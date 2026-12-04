@@ -1,3 +1,5 @@
-add_executable(hello hello-headless.cpp)
-target_link_libraries(hello Vulkan::Vulkan)
+add_executable(hello-headless hello-headless.cpp)
+target_link_libraries(hello-headless Vulkan::Vulkan)
+add_executable(hello-trig hello-trig.cpp)
+target_link_libraries(hello-trig Vulkan::Vulkan)
 # target_link_libraries(hello0 basics)

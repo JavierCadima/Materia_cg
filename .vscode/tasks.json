@@ -1,0 +1,34 @@
+{
+    "version": "2.0.0",
+    "tasks": [
+        {
+            "label": "CMake: configurar e compilar hello-headless",
+            "type": "shell",
+            "command": "bash",
+            "args": [
+                "-lc",
+                "source /home/aluno/vulkan/1.4.363.1/setup-env.sh && cmake -S '${workspaceFolder}' -B '${workspaceFolder}/build' -DCMAKE_BUILD_TYPE=Debug"
+            ],
+            "problemMatcher": "$gcc",
+            "group": "build",
+            "detail": "Configura o projeto CMake com o SDK Vulkan local"
+        },
+        {
+            "label": "CMake: compilar hello-headless",
+            "type": "shell",
+            "command": "bash",
+            "args": [
+                "-lc",
+                "source /home/aluno/vulkan/1.4.363.1/setup-env.sh && cmake --build '${workspaceFolder}/build' --target hello-headless -j2"
+            ],
+            "problemMatcher": "$gcc",
+            "dependsOn": "CMake: configurar e compilar hello-headless",
+            "dependsOrder": "sequence",
+            "group": {
+                "kind": "build",
+                "isDefault": true
+            },
+            "detail": "Compila o executável Vulkan"
+        }
+    ]
+}

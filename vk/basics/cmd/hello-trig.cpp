@@ -1,664 +1,2107 @@
+// ============================================================================
+// hello-trig.cpp
+// Renderização em tempo real (real-time) usando a API Vulkan e classes C++17:
+//   - Fundo escuro limpo pelo RenderPass
+//   - Triângulo RGB interpolado desenhado primeiro com alta opacidade
+//     (triangleAlpha = 0.95), garantindo que ele seja o elemento mais visível
+//   - Letra "J" (inicial de Javier) desenhada por cima com baixa opacidade
+//     (letterAlpha = 0.20) via Alpha Blending em hardware (Porter-Duff Over),
+//     aparecendo como sobreposição translúcida sutil sem ofuscar o triângulo
+//
+// Arquitetura de Regras de Construção e Subsistemas Vulkan (classes C++17):
+//   - x11::X11Window          : Gerencia janela X11/XWayland via dlopen() (RAII)
+//   - Vertex                  : Vértice 2D + cor RGBA e descritores Vulkan
+//   - OpacityVisibilityRule   : Regra de opacidade e invariante de visibilidade
+//   - AspectRatioRule         : Regra de preservação de proporção 1:1 da cena
+//   - BlendRule               : Regra da equação de Alpha Blending Porter-Duff
+//   - RenderableShape         : Classe base abstrata para primitivas 2D
+//   - RgbTriangleShape        : Regra de construção do triângulo RGB interpolado
+//   - LetterJShape            : Regra de construção geométrica da letra "J"
+//   - SceneComposer           : Regra de composição em camadas (Algoritmo do Pintor)
+//   - QueueFamilyIndices      : Índices de filas gráficas e de apresentação
+//   - VulkanContext           : Instância, superfície, GPU física, device e filas
+//   - VulkanSwapchain         : Swapchain, ImageViews e Framebuffers
+//   - GraphicsPipeline        : RenderPass, Shaders SPIR-V, Blending e Pipeline
+//   - VertexBuffer            : Alocação e envio de vértices para memória da GPU
+//   - TriangleJApp            : Orquestrador em tempo real e sincronização CPU/GPU
+// ============================================================================
+
 #include <vulkan/vulkan.h>
+
+#include <dlfcn.h>
 
 #include <algorithm>
 #include <array>
 #include <cmath>
-#include <cstdio>
-#include <cstdlib>
-#include <fstream>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
 #include <iostream>
+#include <limits>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
-static constexpr uint32_t WIDTH = 800;
-static constexpr uint32_t HEIGHT = 600;
+// ----------------------------------------------------------------------------
+// Declarações mínimas da Xlib (X11) carregadas dinamicamente via dlopen().
+// Para que serve: permite abrir uma janela gráfica no Linux/WSLg sem exigir
+//   pacotes extras de desenvolvimento (-dev) como GLFW, SDL ou libx11-dev.
+// Como funciona: define apenas os tipos escalares e a union XEvent compatíveis
+//   com a ABI padrão da biblioteca compartilhada "libX11.so.6", antes de
+//   incluir <vulkan/vulkan_xlib.h>.
+// ----------------------------------------------------------------------------
+struct _XDisplay;                 // Tipo opaco que representa a conexão ao servidor X11
+using Display = _XDisplay;        // Ponteiro/alias usado pelas funções Xlib e Vulkan Xlib
+using Window = unsigned long;     // Identificador numérico (XID) de uma janela no servidor X
+using VisualID = unsigned long;   // Identificador do modo visual de cor da tela X11
+using Atom = unsigned long;       // Identificador inteiro de string internada no X11 (ex.: WM_DELETE_WINDOW)
+using KeySym = unsigned long;     // Código simbólico independente de teclado (ex.: Escape, Q)
+using Bool = int;                 // Tipo booleano da API C da Xlib (0 = falso, != 0 = verdadeiro)
 
-static VkInstance instance;
-static VkSurfaceKHR surface;
-static VkPhysicalDevice physicalDevice;
-static VkDevice device;
-static VkQueue graphicsQueue;
-static VkQueue presentQueue;
-static VkSwapchainKHR swapchain;
-static std::vector<VkImageView> imageViews;
-static VkRenderPass renderPass;
-static VkPipelineLayout pipelineLayout;
-static VkPipeline pipeline;
-static VkCommandPool commandPool;
-static std::vector<VkCommandBuffer> commandBuffers;
-static VkFence fence;
-static VkSemaphore imageAvailable;
-static VkSemaphore renderFinished;
+#include <vulkan/vulkan_xlib.h>
 
-static uint32_t findQueueFamily(VkQueueFlags required) {
-    uint32_t count = 0;
-    vkGetPhysicalDeviceQueueFamilyProperties(physicalDevice, &count, nullptr);
+namespace x11 {
 
-    std::vector<VkQueueFamilyProperties> families(count);
-    vkGetPhysicalDeviceQueueFamilyProperties(physicalDevice, &count, families.data());
+// ----------------------------------------------------------------------------
+// Máscaras de eventos do servidor X11 para XSelectInput.
+// Para que servem: filtram quais eventos o servidor X11 deve enviar à janela.
+// Como funciona: cada bit habilita uma categoria de evento na fila XEvent.
+// ----------------------------------------------------------------------------
+constexpr long kKeyPressMask = (1L << 0);         // Habilita eventos de tecla pressionada
+constexpr long kExposureMask = (1L << 15);        // Habilita notificação de exposição/redesenho
+constexpr long kStructureNotifyMask = (1L << 17); // Habilita notificação de redimensionamento
 
-    for (uint32_t i = 0; i < count; ++i) {
-        VkBool32 present = VK_FALSE;
-        vkGetPhysicalDeviceSurfaceSupportKHR(physicalDevice, i, surface, &present);
+// ----------------------------------------------------------------------------
+// Códigos numéricos dos tipos de evento XEvent tratados em pollEvents().
+// Para que servem: identificam o campo ativo da union XEvent recebida.
+// Como funciona: correspondem às constantes oficiais do protocolo X11.
+// ----------------------------------------------------------------------------
+constexpr int kKeyPress = 2;         // Evento de pressionamento de tecla (usa ev.xkey)
+constexpr int kConfigureNotify = 22; // Evento de mudança de tamanho/posição (usa ev.xconfigure)
+constexpr int kClientMessage = 33;   // Mensagem do Window Manager, como fechar (usa ev.xclient)
 
-        if ((families[i].queueFlags & required) == required &&
-            (required & VK_QUEUE_GRAPHICS_BIT ? present : true)) {
-            return i;
+// ----------------------------------------------------------------------------
+// Códigos KeySym padrão do protocolo X11 para teclas de saída.
+// Para que servem: permitem encerrar o loop em tempo real via teclado.
+// Como funciona: comparados ao retorno de XLookupKeysym(&ev.xkey, 0).
+// ----------------------------------------------------------------------------
+constexpr KeySym kKeyEscape = 0xFF1B; // Tecla ESC
+constexpr KeySym kKeyQ = 0x0071;      // Tecla 'q' minúscula
+constexpr KeySym kKeyUpperQ = 0x0051; // Tecla 'Q' maiúscula
+
+// ----------------------------------------------------------------------------
+// Union compatível com a ABI padrão da XEvent da Xlib.
+// Para que serve: armazenar qualquer evento genérico retornado por XNextEvent().
+// Como funciona: o primeiro campo `type` indica qual membro da union contém
+//   dados válidos (`xkey`, `xconfigure` ou `xclient`), enquanto `pad[24]`
+//   reserva exatamente 192 bytes (em arquiteturas 64-bit) para coincidir com a
+//   struct nativa da libX11.
+// ----------------------------------------------------------------------------
+union XEvent {
+    int type; // Discriminador de tipo do evento X11
+    struct {
+        int type;                // Código do evento (kKeyPress)
+        unsigned long serial;    // Número de sequência da requisição no X11
+        Bool send_event;         // Indica se o evento foi sintetizado por outro cliente
+        Display* display;        // Conexão X11 de origem
+        Window window;           // Janela que recebeu a tecla
+        Window root;             // Janela raiz da tela
+        Window subwindow;        // Subjanela sob o cursor, se houver
+        unsigned long time;      // Timestamp em milissegundos no servidor X
+        int x, y;                // Posição do ponteiro relativa à janela
+        int x_root, y_root;      // Posição do ponteiro relativa à tela raiz
+        unsigned int state;      // Máscara de modificadores (Shift, Ctrl, etc.)
+        unsigned int keycode;    // Código físico da tecla pressionada
+        Bool same_screen;        // Indica se está na mesma tela da janela raiz
+    } xkey;
+    struct {
+        int type;                // Código do evento (kConfigureNotify)
+        unsigned long serial;    // Número de sequência da requisição no X11
+        Bool send_event;         // Indica evento sintético
+        Display* display;        // Conexão X11 de origem
+        Window event;            // Janela que selecionou o evento
+        Window window;           // Janela reconfigurada
+        int x, y;                // Nova posição X/Y da janela
+        int width, height;       // Nova largura e altura úteis da janela em pixels
+        int border_width;        // Espessura da borda em pixels
+        Window above;            // Janela irmã imediatamente abaixo na pilha
+        Bool override_redirect;  // Indica se ignora o Window Manager
+    } xconfigure;
+    struct {
+        int type;                // Código do evento (kClientMessage)
+        unsigned long serial;    // Número de sequência da requisição no X11
+        Bool send_event;         // Indica evento sintético
+        Display* display;        // Conexão X11 de origem
+        Window window;           // Janela alvo da mensagem
+        Atom message_type;       // Átomo que identifica o protocolo (ex.: WM_PROTOCOLS)
+        int format;              // Largura dos elementos de `data` (8, 16 ou 32 bits)
+        union {
+            char b[20];          // Carga útil em bytes (formato 8)
+            short s[10];         // Carga útil em inteiros de 16 bits (formato 16)
+            long l[5];           // Carga útil em longs (formato 32; l[0] guarda o Atom)
+        } data;
+    } xclient;
+    long pad[24]; // Preenchimento de 192 bytes para compatibilidade binária com libX11
+};
+
+// ----------------------------------------------------------------------------
+// Carrega dinamicamente o ponteiro de uma função da biblioteca compartilhada.
+// Para que serve: resolver símbolos da libX11 em tempo de execução sem linkagem
+//   estática contra `-lX11`.
+// Como funciona: chama dlsym() e copia os bytes do ponteiro retornado para
+//   `outFn` usando std::memcpy, evitando casts diretos de `void*` para ponteiro
+//   de função (proibidos sob `-Wpedantic` em C++17).
+// ----------------------------------------------------------------------------
+template <typename Fn>
+void loadSymbol(void* lib, const char* name, Fn& outFn) {
+    void* sym = dlsym(lib, name);
+    if (!sym) {
+        throw std::runtime_error(std::string("Símbolo X11 não encontrado: ") + name);
+    }
+    static_assert(sizeof(Fn) == sizeof(void*), "Tamanho inesperado de ponteiro de função");
+    std::memcpy(&outFn, &sym, sizeof(Fn));
+}
+
+// ----------------------------------------------------------------------------
+// Classe RAII que encapsula a conexão com o servidor X11 e a janela gráfica.
+// Para que serve: abrir uma janela nativa visível na tela, capturar eventos de
+//   teclado/redimensionamento/fechamento sem bloquear o loop gráfico e liberar
+//   todos os handles X11 automaticamente ao sair do escopo.
+// Como funciona: carrega `libX11.so.6` via dlopen(), resolve os ponteiros de
+//   função da Xlib, cria a janela com XCreateSimpleWindow(), registra o átomo
+//   `WM_DELETE_WINDOW` para interceptar o botão de fechar e realiza o cleanup
+//   ordenado no destrutor (~X11Window).
+// ----------------------------------------------------------------------------
+class X11Window {
+public:
+    // Construtor padrão.
+    // Para que serve: inicializar uma instância vazia pronta para receber create().
+    X11Window() = default;
+
+    // Destrutor RAII.
+    // Para que serve: garantir liberação automática de janela, display e biblioteca.
+    // Como funciona: delega para destroy(), que é idempotente.
+    ~X11Window() { destroy(); }
+
+    X11Window(const X11Window&) = delete;
+    X11Window& operator=(const X11Window&) = delete;
+
+    // Abre a janela gráfica X11 com largura `w`, altura `h` e título `title`.
+    // Para que serve: criar a superfície visual onde a swapchain Vulkan desenhará.
+    // Como funciona: carrega `libX11.so.6`, resolve as 15 funções necessárias,
+    //   conecta ao DISPLAY padrão, cria e mapeia a janela no gerenciador de
+    //   janelas e força o envio imediato dos comandos via XFlush().
+    void create(uint32_t w, uint32_t h, const char* title) {
+        width_ = w;
+        height_ = h;
+
+        lib_ = dlopen("libX11.so.6", RTLD_LAZY);
+        if (!lib_) {
+            throw std::runtime_error(
+                "Não foi possível carregar libX11.so.6 para abrir a janela.");
+        }
+
+        loadSymbol(lib_, "XOpenDisplay", openDisplay_);
+        loadSymbol(lib_, "XDefaultScreen", defaultScreen_);
+        loadSymbol(lib_, "XRootWindow", rootWindow_);
+        loadSymbol(lib_, "XCreateSimpleWindow", createSimpleWindow_);
+        loadSymbol(lib_, "XStoreName", storeName_);
+        loadSymbol(lib_, "XSelectInput", selectInput_);
+        loadSymbol(lib_, "XInternAtom", internAtom_);
+        loadSymbol(lib_, "XSetWMProtocols", setWMProtocols_);
+        loadSymbol(lib_, "XMapWindow", mapWindow_);
+        loadSymbol(lib_, "XFlush", flush_);
+        loadSymbol(lib_, "XPending", pending_);
+        loadSymbol(lib_, "XNextEvent", nextEvent_);
+        loadSymbol(lib_, "XLookupKeysym", lookupKeysym_);
+        loadSymbol(lib_, "XDestroyWindow", destroyWindow_);
+        loadSymbol(lib_, "XCloseDisplay", closeDisplay_);
+
+        display_ = openDisplay_(nullptr);
+        if (!display_) {
+            throw std::runtime_error(
+                "Falha ao conectar ao servidor X11 (verifique a variável DISPLAY).");
+        }
+
+        const int screen = defaultScreen_(display_);
+        const Window root = rootWindow_(display_, screen);
+
+        window_ = createSimpleWindow_(display_, root, 0, 0, width_, height_, 0, 0, 0);
+        storeName_(display_, window_, title);
+        selectInput_(display_, window_, kExposureMask | kKeyPressMask | kStructureNotifyMask);
+
+        // Intercepta o clique no botão de fechar (X) da janela em vez de matar o processo.
+        wmDeleteWindow_ = internAtom_(display_, "WM_DELETE_WINDOW", 0);
+        setWMProtocols_(display_, window_, &wmDeleteWindow_, 1);
+
+        mapWindow_(display_, window_);
+        flush_(display_);
+    }
+
+    // Processa todos os eventos pendentes da janela sem bloquear o render loop.
+    // Para que serve: manter a janela responsiva em tempo real.
+    // Como funciona: consulta XPending() em laço não-bloqueante e lê cada
+    //   evento com XNextEvent(), atualizando `shouldClose_` (ESC/Q/botão X)
+    //   e `width_`/`height_`/`resized_` (redimensionamento).
+    void pollEvents() {
+        while (pending_(display_) > 0) {
+            XEvent ev{};
+            nextEvent_(display_, &ev);
+
+            if (ev.type == kClientMessage) {
+                if (static_cast<Atom>(ev.xclient.data.l[0]) == wmDeleteWindow_) {
+                    shouldClose_ = true;
+                }
+            } else if (ev.type == kConfigureNotify) {
+                const uint32_t newW = static_cast<uint32_t>(std::max(1, ev.xconfigure.width));
+                const uint32_t newH = static_cast<uint32_t>(std::max(1, ev.xconfigure.height));
+                if (newW != width_ || newH != height_) {
+                    width_ = newW;
+                    height_ = newH;
+                    resized_ = true;
+                }
+            } else if (ev.type == kKeyPress) {
+                const KeySym key = lookupKeysym_(&ev.xkey, 0);
+                if (key == kKeyEscape || key == kKeyQ || key == kKeyUpperQ) {
+                    shouldClose_ = true;
+                }
+            }
         }
     }
 
-    throw std::runtime_error("Não foi encontrada uma fila Vulkan adequada.");
-}
-
-static std::vector<char> loadFile(const char* path) {
-    std::ifstream file(path, std::ios::binary | std::ios::ate);
-
-    if (!file)
-        throw std::runtime_error("Não foi possível abrir o shader compilado.");
-
-    const size_t size = static_cast<size_t>(file.tellg());
-    std::vector<char> data(size);
-    file.seekg(0);
-    file.read(data.data(), size);
-    return data;
-}
-
-static VkShaderModule compileShader(const char* name,
-                                   const char* stage,
-                                   const char* source) {
-    char sourcePath[128];
-    char spvPath[128];
-
-    std::snprintf(sourcePath, sizeof(sourcePath), "/tmp/%s.glsl", name);
-    std::snprintf(spvPath, sizeof(spvPath), "/tmp/%s.spv", name);
-
-    std::ofstream file(sourcePath);
-    file << source;
-    file.close();
-
-    char command[512];
-    std::snprintf(command, sizeof(command),
-                  "glslc -fshader-stage=%s %s -o %s",
-                  stage, sourcePath, spvPath);
-
-    if (std::system(command) != 0)
-        throw std::runtime_error("Falha ao executar glslc.");
-
-    const std::vector<char> code = loadFile(spvPath);
-
-    VkShaderModuleCreateInfo info{};
-    info.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
-    info.codeSize = code.size();
-    info.pCode = reinterpret_cast<const uint32_t*>(code.data());
-
-    VkShaderModule module;
-    vkCreateShaderModule(device, &info, nullptr, &module);
-    return module;
-}
-
-#if 0
-int main() {
-    VkApplicationInfo appInfo{};
-    appInfo.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
-    appInfo.pApplicationName = "J dentro do triangulo";
-    appInfo.applicationVersion = VK_MAKE_VERSION(1, 0, 0);
-    appInfo.pEngineName = "Nenhum";
-    appInfo.engineVersion = VK_MAKE_VERSION(1, 0, 0);
-    appInfo.apiVersion = VK_API_VERSION_1_0;
-
-    VkInstanceCreateInfo instanceInfo{};
-    instanceInfo.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
-    instanceInfo.pApplicationInfo = &appInfo;
-
-    vkCreateInstance(&instanceInfo, nullptr, &instance);
-
-    uint32_t deviceCount = 0;
-    vkEnumeratePhysicalDevices(instance, &deviceCount, nullptr);
-
-    std::vector<VkPhysicalDevice> devices(deviceCount);
-    vkEnumeratePhysicalDevices(instance, &deviceCount, devices.data());
-    physicalDevice = devices[0];
-
-    const uint32_t graphicsFamily = findQueueFamily(VK_QUEUE_GRAPHICS_BIT);
-
-    float priority = 1.0f;
-    VkDeviceQueueCreateInfo queueInfo{};
-    queueInfo.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
-    queueInfo.queueFamilyIndex = graphicsFamily;
-    queueInfo.queueCount = 1;
-    queueInfo.pQueuePriorities = &priority;
-
-    VkDeviceCreateInfo deviceInfo{};
-    deviceInfo.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
-    deviceInfo.queueCreateInfoCount = 1;
-    deviceInfo.pQueueCreateInfos = &queueInfo;
-
-    const char* deviceExtensions[] = {VK_KHR_SWAPCHAIN_EXTENSION_NAME};
-    deviceInfo.enabledExtensionCount = 1;
-    deviceInfo.ppEnabledExtensionNames = deviceExtensions;
-
-    vkCreateDevice(physicalDevice, &deviceInfo, nullptr, &device);
-    vkGetDeviceQueue(device, graphicsFamily, 0, &graphicsQueue);
-    presentQueue = graphicsQueue;
-
-    VkSurfaceCapabilitiesKHR capabilities;
-    vkGetPhysicalDeviceSurfaceCapabilitiesKHR(
-        physicalDevice, surface, &capabilities);
-
-    VkSurfaceFormatKHR format{};
-    uint32_t formatCount = 0;
-    vkGetPhysicalDeviceSurfaceFormatsKHR(
-        physicalDevice, surface, &formatCount, nullptr);
-
-    std::vector<VkSurfaceFormatKHR> formats(formatCount);
-    vkGetPhysicalDeviceSurfaceFormatsKHR(
-        physicalDevice, surface, &formatCount, formats.data());
-    format = formats[0];
-
-    VkPresentModeKHR presentMode = VK_PRESENT_MODE_FIFO_KHR;
-    VkExtent2D extent = {WIDTH, HEIGHT};
-
-    VkSwapchainCreateInfoKHR swapchainInfo{};
-    swapchainInfo.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR;
-    swapchainInfo.surface = surface;
-    swapchainInfo.minImageCount =
-        capabilities.minImageCount < 2 ? 2 : capabilities.minImageCount;
-    swapchainInfo.imageFormat = format.format;
-    swapchainInfo.imageColorSpace = format.colorSpace;
-    swapchainInfo.imageExtent = extent;
-    swapchainInfo.imageArrayLayers = 1;
-    swapchainInfo.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
-    swapchainInfo.queueFamilyIndexCount = 1;
-    swapchainInfo.pQueueFamilyIndices = &graphicsFamily;
-    swapchainInfo.preTransform = capabilities.currentTransform;
-    swapchainInfo.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
-    swapchainInfo.presentMode = presentMode;
-    swapchainInfo.clipped = VK_TRUE;
-
-    vkCreateSwapchainKHR(device, &swapchainInfo, nullptr, &swapchain);
-
-    uint32_t imageCount = 0;
-    vkGetSwapchainImagesKHR(device, swapchain, &imageCount, nullptr);
-
-    std::vector<VkImage> images(imageCount);
-    vkGetSwapchainImagesKHR(device, swapchain, &imageCount, images.data());
-
-    imageViews.resize(imageCount);
-
-    for (uint32_t i = 0; i < imageCount; ++i) {
-        VkImageViewCreateInfo viewInfo{};
-        viewInfo.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
-        viewInfo.image = images[i];
-        viewInfo.viewType = VK_IMAGE_VIEW_TYPE_2D;
-        viewInfo.format = format.format;
-        viewInfo.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-        viewInfo.subresourceRange.baseMipLevel = 0;
-        viewInfo.subresourceRange.levelCount = 1;
-        viewInfo.subresourceRange.baseArrayLayer = 0;
-        viewInfo.subresourceRange.layerCount = 1;
-
-        vkCreateImageView(device, &viewInfo, nullptr, &imageViews[i]);
+    // Destrói a janela, fecha a conexão X11 e descarrega libX11.so.6.
+    // Para que serve: liberar todos os recursos de sistema operacional sem vazamentos.
+    // Como funciona: verifica cada handle antes de destruir e zera os ponteiros
+    //   para evitar dupla liberação.
+    void destroy() {
+        if (display_) {
+            if (window_) {
+                destroyWindow_(display_, window_);
+                window_ = 0;
+            }
+            closeDisplay_(display_);
+            display_ = nullptr;
+        }
+        if (lib_) {
+            dlclose(lib_);
+            lib_ = nullptr;
+        }
     }
 
-    VkAttachmentDescription colorAttachment{};
-    colorAttachment.format = format.format;
-    colorAttachment.samples = VK_SAMPLE_COUNT_1_BIT;
-    colorAttachment.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
-    colorAttachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-    colorAttachment.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-    colorAttachment.finalLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+    // Retorna o ponteiro Display* da conexão X11 (usado em VkXlibSurfaceCreateInfoKHR).
+    Display* display() const { return display_; }
 
-    VkAttachmentReference colorReference{};
-    colorReference.layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    // Retorna o identificador Window da janela X11 (usado em VkXlibSurfaceCreateInfoKHR).
+    Window window() const { return window_; }
 
-    VkSubpassDescription subpass{};
-    subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
-    subpass.colorAttachmentCount = 1;
-    subpass.pColorAttachments = &colorReference;
+    // Retorna a largura atual da janela em pixels.
+    uint32_t width() const { return width_; }
 
-    VkRenderPassCreateInfo renderPassInfo{};
-    renderPassInfo.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
-    renderPassInfo.attachmentCount = 1;
-    renderPassInfo.pAttachments = &colorAttachment;
-    renderPassInfo.subpassCount = 1;
-    renderPassInfo.pSubpasses = &subpass;
+    // Retorna a altura atual da janela em pixels.
+    uint32_t height() const { return height_; }
 
-    vkCreateRenderPass(device, &renderPassInfo, nullptr, &renderPass);
+    // Indica se o usuário solicitou encerrar a aplicação (ESC, Q ou botão fechar).
+    bool shouldClose() const { return shouldClose_; }
 
-    const char* vertexSource = R"(
-#version 450
-void main() {
-    vec2 positions[3] = vec2[](
-        vec2(-1.0, -1.0),
-        vec2( 3.0, -1.0),
-        vec2(-1.0,  3.0)
-    );
-    gl_Position = vec4(positions[gl_VertexIndex], 0.0, 1.0);
-}
-)";
-
-    const char* fragmentSource = R"(
-#version 450
-layout(location = 0) out vec4 outColor;
-layout(push_constant) uniform PushConstants {
-    vec2 resolution;
-} pc;
-
-float sdBox(vec2 p, vec2 b) {
-    vec2 d = abs(p) - b;
-    return length(max(d, 0.0)) + min(max(d.x, d.y), 0.0);
-}
-
-void main() {
-    vec2 p = (2.0 * gl_FragCoord.xy - pc.resolution)
-             / pc.resolution.y;
-
-    vec2 a = vec2(-0.75, -0.70);
-    vec2 b = vec2( 0.75, -0.70);
-    vec2 c = vec2( 0.00,  0.75);
-
-    float e1 = (b.x - a.x) * (p.y - a.y)
-             - (b.y - a.y) * (p.x - a.x);
-    float e2 = (c.x - b.x) * (p.y - b.y)
-             - (c.y - b.y) * (p.x - b.x);
-    float e3 = (a.x - c.x) * (p.y - c.y)
-             - (a.y - c.y) * (p.x - c.x);
-
-    bool insideTriangle = e1 >= 0.0 && e2 >= 0.0 && e3 >= 0.0;
-
-    float stem = sdBox(p - vec2( 0.10,  0.05), vec2(0.09, 0.53));
-    float top  = sdBox(p - vec2( 0.10,  0.58), vec2(0.28, 0.09));
-    float hook = sdBox(p - vec2(-0.13, -0.48), vec2(0.32, 0.09));
-    float side = sdBox(p - vec2(-0.36, -0.25), vec2(0.09, 0.23));
-
-    float jDistance = min(min(stem, top), min(hook, side));
-    bool insideJ = jDistance < 0.0;
-
-    if (insideJ)
-        outColor = vec4(1.0, 1.0, 0.95, 1.0);
-    else if (insideTriangle)
-        outColor = vec4(0.10, 0.40, 1.0, 0.12);
-    else
-        outColor = vec4(0.02, 0.02, 0.04, 1.0);
-}
-)";
-
-    VkShaderModule vertexModule =
-        compileShader("hello_j_vert", "vertex", vertexSource);
-    VkShaderModule fragmentModule =
-        compileShader("hello_j_frag", "fragment", fragmentSource);
-
-    VkPipelineShaderStageCreateInfo shaderStages[2]{};
-
-    shaderStages[0].sType =
-        VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-    shaderStages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
-    shaderStages[0].module = vertexModule;
-    shaderStages[0].pName = "main";
-
-    shaderStages[1].sType =
-        VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-    shaderStages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
-    shaderStages[1].module = fragmentModule;
-    shaderStages[1].pName = "main";
-
-    VkPipelineVertexInputStateCreateInfo vertexInput{};
-    vertexInput.sType =
-        VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
-
-    VkPipelineInputAssemblyStateCreateInfo assembly{};
-    assembly.sType =
-        VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
-    assembly.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
-
-    VkViewport viewport{};
-    viewport.width = WIDTH;
-    viewport.height = HEIGHT;
-    viewport.maxDepth = 1.0f;
-
-    VkRect2D scissor{};
-    scissor.extent = extent;
-
-    VkPipelineViewportStateCreateInfo viewportState{};
-    viewportState.sType =
-        VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
-    viewportState.viewportCount = 1;
-    viewportState.pViewports = &viewport;
-    viewportState.scissorCount = 1;
-    viewportState.pScissors = &scissor;
-
-    VkPipelineRasterizationStateCreateInfo rasterizer{};
-    rasterizer.sType =
-        VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
-    rasterizer.polygonMode = VK_POLYGON_MODE_FILL;
-    rasterizer.lineWidth = 1.0f;
-    rasterizer.cullMode = VK_CULL_MODE_NONE;
-
-    VkPipelineMultisampleStateCreateInfo multisampling{};
-    multisampling.sType =
-        VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
-    multisampling.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
-
-    VkPipelineColorBlendAttachmentState blendAttachment{};
-    blendAttachment.blendEnable = VK_TRUE;
-    blendAttachment.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
-    blendAttachment.dstColorBlendFactor =
-        VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
-    blendAttachment.colorBlendOp = VK_BLEND_OP_ADD;
-    blendAttachment.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
-    blendAttachment.dstAlphaBlendFactor =
-        VK_BLEND_FACTOR_ZERO;
-    blendAttachment.alphaBlendOp = VK_BLEND_OP_ADD;
-    blendAttachment.colorWriteMask =
-        VK_COLOR_COMPONENT_R_BIT |
-        VK_COLOR_COMPONENT_G_BIT |
-        VK_COLOR_COMPONENT_B_BIT |
-        VK_COLOR_COMPONENT_A_BIT;
-
-    VkPipelineColorBlendStateCreateInfo blending{};
-    blending.sType =
-        VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
-    blending.attachmentCount = 1;
-    blending.pAttachments = &blendAttachment;
-
-    VkPushConstantRange pushRange{};
-    pushRange.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
-    pushRange.offset = 0;
-    pushRange.size = sizeof(float) * 2;
-
-    VkPipelineLayoutCreateInfo layoutInfo{};
-    layoutInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
-    layoutInfo.pushConstantRangeCount = 1;
-    layoutInfo.pPushConstantRanges = &pushRange;
-
-    vkCreatePipelineLayout(
-        device, &layoutInfo, nullptr, &pipelineLayout);
-
-    VkGraphicsPipelineCreateInfo pipelineInfo{};
-    pipelineInfo.sType =
-        VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
-    pipelineInfo.stageCount = 2;
-    pipelineInfo.pStages = shaderStages;
-    pipelineInfo.pVertexInputState = &vertexInput;
-    pipelineInfo.pInputAssemblyState = &assembly;
-    pipelineInfo.pViewportState = &viewportState;
-    pipelineInfo.pRasterizationState = &rasterizer;
-    pipelineInfo.pMultisampleState = &multisampling;
-    pipelineInfo.pColorBlendState = &blending;
-    pipelineInfo.layout = pipelineLayout;
-    pipelineInfo.renderPass = renderPass;
-
-    vkCreateGraphicsPipelines(
-        device, VK_NULL_HANDLE, 1, &pipelineInfo, nullptr, &pipeline);
-
-    vkDestroyShaderModule(device, fragmentModule, nullptr);
-    vkDestroyShaderModule(device, vertexModule, nullptr);
-
-    std::vector<VkFramebuffer> framebuffers(imageCount);
-
-    for (uint32_t i = 0; i < imageCount; ++i) {
-        VkFramebufferCreateInfo framebufferInfo{};
-        framebufferInfo.sType =
-            VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
-        framebufferInfo.renderPass = renderPass;
-        framebufferInfo.attachmentCount = 1;
-        framebufferInfo.pAttachments = &imageViews[i];
-        framebufferInfo.width = WIDTH;
-        framebufferInfo.height = HEIGHT;
-        framebufferInfo.layers = 1;
-
-        vkCreateFramebuffer(
-            device, &framebufferInfo, nullptr, &framebuffers[i]);
+    // Consome a flag de redimensionamento da janela.
+    // Para que serve: avisar a Swapchain exatamente uma vez por redimensionamento.
+    // Como funciona: lê `resized_`, redefine-o para false e retorna o valor lido.
+    bool consumeResized() {
+        const bool wasResized = resized_;
+        resized_ = false;
+        return wasResized;
     }
 
-    VkCommandPoolCreateInfo poolInfo{};
-    poolInfo.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
-    poolInfo.queueFamilyIndex = graphicsFamily;
+private:
+    void* lib_ = nullptr;        // Handle retornado por dlopen("libX11.so.6")
+    Display* display_ = nullptr; // Conexão ativa com o servidor gráfico X11
+    Window window_ = 0;          // ID da janela criada no servidor X11
+    Atom wmDeleteWindow_ = 0;    // Átomo do protocolo WM_DELETE_WINDOW
+    uint32_t width_ = 800;       // Largura atual da área cliente em pixels
+    uint32_t height_ = 600;      // Altura atual da área cliente em pixels
+    bool shouldClose_ = false;   // Sinaliza término do loop principal
+    bool resized_ = false;       // Sinaliza que a janela mudou de dimensões
 
-    vkCreateCommandPool(device, &poolInfo, nullptr, &commandPool);
+    // Ponteiros de função carregados dinamicamente da libX11.so.6:
+    Display* (*openDisplay_)(const char*) = nullptr; // Abre conexão com o servidor X
+    int (*defaultScreen_)(Display*) = nullptr;       // Obtém índice da tela padrão
+    Window (*rootWindow_)(Display*, int) = nullptr;  // Obtém janela raiz da tela
+    Window (*createSimpleWindow_)(Display*, Window, int, int, unsigned int, unsigned int,
+                                  unsigned int, unsigned long, unsigned long) = nullptr; // Cria janela X11
+    int (*storeName_)(Display*, Window, const char*) = nullptr;            // Define título da janela
+    int (*selectInput_)(Display*, Window, long) = nullptr;                 // Seleciona máscara de eventos
+    Atom (*internAtom_)(Display*, const char*, Bool) = nullptr;            // Resolve átomo X11 pelo nome
+    int (*setWMProtocols_)(Display*, Window, Atom*, int) = nullptr;        // Registra protocolos do WM
+    int (*mapWindow_)(Display*, Window) = nullptr;                         // Torna a janela visível na tela
+    int (*flush_)(Display*) = nullptr;                                     // Envia fila de comandos ao servidor X
+    int (*pending_)(Display*) = nullptr;                                   // Conta eventos pendentes na fila
+    int (*nextEvent_)(Display*, XEvent*) = nullptr;                        // Retira próximo evento da fila
+    KeySym (*lookupKeysym_)(void*, int) = nullptr;                         // Converte keycode em KeySym
+    int (*destroyWindow_)(Display*, Window) = nullptr;                     // Destrói janela no servidor X
+    int (*closeDisplay_)(Display*) = nullptr;                              // Fecha conexão com o servidor X
+};
 
-    VkCommandBufferAllocateInfo allocateInfo{};
-    allocateInfo.sType =
-        VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
-    allocateInfo.commandPool = commandPool;
-    allocateInfo.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-    allocateInfo.commandBufferCount = imageCount;
+} // namespace x11
 
-    commandBuffers.resize(imageCount);
-    vkAllocateCommandBuffers(device, &allocateInfo, commandBuffers.data());
+// ----------------------------------------------------------------------------
+// Shaders SPIR-V pré-compilados embutidos diretamente no código.
+// Para que servem: definem as etapas programáveis da GPU (Vertex Shader e
+//   Fragment Shader) em formato binário padronizado pela Khronos (SPIR-V),
+//   eliminando a dependência do compilador externo `glslc` durante o build.
+//
+// Código GLSL equivalente do Vertex Shader:
+//   #version 450
+//   layout(location = 0) in vec2 inPos;     // Posição 2D normalizada do vértice
+//   layout(location = 1) in vec4 inColor;   // Cor RGBA (a = opacidade da camada)
+//   layout(location = 0) out vec4 fragColor;// Saída interpolada para o Fragment Shader
+//   layout(push_constant) uniform PushConstants {
+//       vec2 scale; // Fator de escala para preservar proporção 1:1 (AspectRatioRule)
+//   } pc;
+//   void main() {
+//       gl_Position = vec4(inPos * pc.scale, 0.0, 1.0);
+//       fragColor = inColor;
+//   }
+// ----------------------------------------------------------------------------
+static const uint32_t kVertexShaderSpv[] = {
+    0x07230203, 0x00010000, 0x00000000, 0x00000022, 0x00000000, 0x00020011,
+    0x00000001, 0x0003000e, 0x00000000, 0x00000001, 0x0009000f, 0x00000000,
+    0x00000001, 0x6e69616d, 0x00000000, 0x0000000d, 0x0000000e, 0x0000000f,
+    0x00000010, 0x00030047, 0x0000000b, 0x00000002, 0x00050048, 0x0000000b,
+    0x00000000, 0x0000000b, 0x00000000, 0x00030047, 0x00000011, 0x00000002,
+    0x00050048, 0x00000011, 0x00000000, 0x00000023, 0x00000000, 0x00040047,
+    0x0000000e, 0x0000001e, 0x00000000, 0x00040047, 0x0000000f, 0x0000001e,
+    0x00000001, 0x00040047, 0x00000010, 0x0000001e, 0x00000000, 0x00020013,
+    0x00000002, 0x00030021, 0x00000003, 0x00000002, 0x00030016, 0x00000004,
+    0x00000020, 0x00040015, 0x00000005, 0x00000020, 0x00000001, 0x00040017,
+    0x00000006, 0x00000004, 0x00000002, 0x00040017, 0x00000007, 0x00000004,
+    0x00000004, 0x00040020, 0x00000008, 0x00000001, 0x00000006, 0x00040020,
+    0x00000009, 0x00000001, 0x00000007, 0x00040020, 0x0000000a, 0x00000003,
+    0x00000007, 0x0003001e, 0x0000000b, 0x00000007, 0x00040020, 0x0000000c,
+    0x00000003, 0x0000000b, 0x0003001e, 0x00000011, 0x00000006, 0x00040020,
+    0x00000012, 0x00000009, 0x00000011, 0x00040020, 0x00000013, 0x00000009,
+    0x00000006, 0x0004002b, 0x00000005, 0x00000015, 0x00000000, 0x0004002b,
+    0x00000004, 0x00000016, 0x00000000, 0x0004002b, 0x00000004, 0x00000017,
+    0x3f800000, 0x0004003b, 0x0000000c, 0x0000000d, 0x00000003, 0x0004003b,
+    0x00000008, 0x0000000e, 0x00000001, 0x0004003b, 0x00000009, 0x0000000f,
+    0x00000001, 0x0004003b, 0x0000000a, 0x00000010, 0x00000003, 0x0004003b,
+    0x00000012, 0x00000014, 0x00000009, 0x00050036, 0x00000002, 0x00000001,
+    0x00000000, 0x00000003, 0x000200f8, 0x00000018, 0x0004003d, 0x00000006,
+    0x00000019, 0x0000000e, 0x00050041, 0x00000013, 0x0000001a, 0x00000014,
+    0x00000015, 0x0004003d, 0x00000006, 0x0000001b, 0x0000001a, 0x00050085,
+    0x00000006, 0x0000001c, 0x00000019, 0x0000001b, 0x00050051, 0x00000004,
+    0x0000001d, 0x0000001c, 0x00000000, 0x00050051, 0x00000004, 0x0000001e,
+    0x0000001c, 0x00000001, 0x00070050, 0x00000007, 0x0000001f, 0x0000001d,
+    0x0000001e, 0x00000016, 0x00000017, 0x00050041, 0x0000000a, 0x00000020,
+    0x0000000d, 0x00000015, 0x0003003e, 0x00000020, 0x0000001f, 0x0004003d,
+    0x00000007, 0x00000021, 0x0000000f, 0x0003003e, 0x00000010, 0x00000021,
+    0x000100fd, 0x00010038,
+};
 
-    for (uint32_t i = 0; i < imageCount; ++i) {
+// ----------------------------------------------------------------------------
+// Código GLSL equivalente do Fragment Shader:
+//   #version 450
+//   layout(location = 0) in vec4 fragColor; // Cor RGBA interpolada pelo rasterizador
+//   layout(location = 0) out vec4 outColor; // Cor final enviada ao Color Blending
+//   void main() {
+//       outColor = fragColor;
+//   }
+// Para que serve: atribuir a cor final de cada fragmento (pixel candidato).
+// Como funciona: recebe `fragColor` interpolada baricentricamente entre os
+//   3 vértices do triângulo e a repassa intacta (incluindo o canal alfa `a`)
+//   para o estágio de mistura em hardware (BlendRule).
+// ----------------------------------------------------------------------------
+static const uint32_t kFragmentShaderSpv[] = {
+    0x07230203, 0x00010000, 0x00000000, 0x0000000c, 0x00000000, 0x00020011,
+    0x00000001, 0x0003000e, 0x00000000, 0x00000001, 0x0007000f, 0x00000004,
+    0x00000001, 0x6e69616d, 0x00000000, 0x00000008, 0x00000009, 0x00030010,
+    0x00000001, 0x00000007, 0x00040047, 0x00000008, 0x0000001e, 0x00000000,
+    0x00040047, 0x00000009, 0x0000001e, 0x00000000, 0x00020013, 0x00000002,
+    0x00030021, 0x00000003, 0x00000002, 0x00030016, 0x00000004, 0x00000020,
+    0x00040017, 0x00000005, 0x00000004, 0x00000004, 0x00040020, 0x00000006,
+    0x00000001, 0x00000005, 0x00040020, 0x00000007, 0x00000003, 0x00000005,
+    0x0004003b, 0x00000006, 0x00000008, 0x00000001, 0x0004003b, 0x00000007,
+    0x00000009, 0x00000003, 0x00050036, 0x00000002, 0x00000001, 0x00000000,
+    0x00000003, 0x000200f8, 0x0000000a, 0x0004003d, 0x00000005, 0x0000000b,
+    0x00000008, 0x0003003e, 0x00000009, 0x0000000b, 0x000100fd, 0x00010038,
+};
+
+// ----------------------------------------------------------------------------
+// Classe que representa um vértice 2D com cor RGBA enviado à GPU.
+// Para que serve: transportar posição e cor/opacidade de cada vértice da CPU
+//   para o Vertex Buffer e descrever esse formato ao pipeline Vulkan.
+// Como funciona: mantém os 6 floats públicos em layout padrão contíguo
+//   (24 bytes por vértice) para compatibilidade estrita com `offsetof`, e
+//   fornece os descritores `getBindingDescription()` e
+//   `getAttributeDescriptions()` para ligar os campos às entradas do shader.
+// ----------------------------------------------------------------------------
+class Vertex {
+public:
+    float x; // Coordenada horizontal normalizada [-1, +1] (-X = esquerda, +X = direita)
+    float y; // Coordenada vertical normalizada [-1, +1] (-Y = topo, +Y = base no Vulkan)
+    float r; // Componente de cor Vermelho no intervalo [0, 1]
+    float g; // Componente de cor Verde no intervalo [0, 1]
+    float b; // Componente de cor Azul no intervalo [0, 1]
+    float a; // Canal Alfa (opacidade) no intervalo [0, 1] usado pelo Alpha Blending
+
+    // Descreve o ritmo de leitura e o passo em bytes (stride) do Vertex Buffer.
+    // Para que serve: informar ao Input Assembler da GPU quantos bytes avançar
+    //   a cada vértice lido do buffer vinculado no binding 0.
+    // Como funciona: configura `stride = sizeof(Vertex)` (24 bytes) e
+    //   `inputRate = VK_VERTEX_INPUT_RATE_VERTEX` (1 registro por vértice).
+    static VkVertexInputBindingDescription getBindingDescription() {
+        VkVertexInputBindingDescription binding{};
+        binding.binding = 0;
+        binding.stride = sizeof(Vertex);
+        binding.inputRate = VK_VERTEX_INPUT_RATE_VERTEX;
+        return binding;
+    }
+
+    // Mapeia os campos da classe Vertex para as localizações do Vertex Shader.
+    // Para que serve: conectar `x, y` a `location = 0` e `r, g, b, a` a `location = 1`.
+    // Como funciona: calcula o deslocamento exato de cada atributo com `offsetof`
+    //   e define o formato IEEE-754 de 32 bits (`R32G32_SFLOAT` e `R32G32B32A32_SFLOAT`).
+    static std::array<VkVertexInputAttributeDescription, 2> getAttributeDescriptions() {
+        std::array<VkVertexInputAttributeDescription, 2> attrs{};
+
+        // Atributo 0: posição vec2 (x, y) em bytes [0..7]
+        attrs[0].binding = 0;
+        attrs[0].location = 0;
+        attrs[0].format = VK_FORMAT_R32G32_SFLOAT;
+        attrs[0].offset = static_cast<uint32_t>(offsetof(Vertex, x));
+
+        // Atributo 1: cor vec4 (r, g, b, a) em bytes [8..23]
+        attrs[1].binding = 0;
+        attrs[1].location = 1;
+        attrs[1].format = VK_FORMAT_R32G32B32A32_SFLOAT;
+        attrs[1].offset = static_cast<uint32_t>(offsetof(Vertex, r));
+
+        return attrs;
+    }
+};
+
+static_assert(std::is_standard_layout<Vertex>::value,
+              "Vertex precisa manter standard-layout para uso seguro de offsetof.");
+
+// ----------------------------------------------------------------------------
+// Classe que encapsula a regra de opacidade e hierarquia visual da cena.
+// Para que serve: garantir formalmente que o Triângulo RGB seja sempre MAIS
+//   visível do que a letra do nome ("J"), impedindo que a regra fique invertida.
+// Como funciona: armazena as cores e opacidades das camadas como atributos
+//   privados e impõe o invariante matemático:
+//       0.0 <= letterAlpha < triangleAlpha <= 1.0
+//   Na equação Porter-Duff "Over" (C_final = a_src * C_src + (1 - a_src) * C_dst):
+//     1º) O triângulo RGB é desenhado com `triangleAlpha = 0.95` (alta opacidade),
+//         ficando vibrante e dominante sobre o fundo escuro.
+//     2º) A letra "J" é desenhada por cima com `letterAlpha = 0.20` (baixa opacidade),
+//         preservando 80% da cor do triângulo por baixo e permanecendo sutil.
+// ----------------------------------------------------------------------------
+class OpacityVisibilityRule {
+public:
+    // Construtor com valores padrão validados (triângulo 0.95 > letra 0.20).
+    // Para que serve: permitir configurar a regra de visibilidade mantendo o
+    //   contrato inviolável de que o triângulo domina a letra.
+    // Como funciona: delega para `setOpacities()` para validar os limites [0, 1]
+    //   e verificar `triangleAlpha > letterAlpha`.
+    explicit OpacityVisibilityRule(
+        float triangleAlpha = 0.95f,
+        float letterAlpha = 0.20f,
+        std::array<float, 4> clearColor = {0.03f, 0.04f, 0.08f, 1.0f},
+        std::array<float, 3> letterRgb = {1.00f, 0.98f, 0.92f})
+        : clearColor_(clearColor),
+          letterRgb_(letterRgb) {
+        setOpacities(triangleAlpha, letterAlpha);
+    }
+
+    // Atualiza e valida os fatores de opacidade do triângulo e da letra.
+    // Para que serve: impedir em tempo de execução qualquer inversão da regra
+    //   de visibilidade entre o triângulo e a letra.
+    // Como funciona: rejeita valores fora de [0.0, 1.0] ou situações em que
+    //   `triangleAlpha <= letterAlpha`, lançando `std::invalid_argument`.
+    void setOpacities(float triangleAlpha, float letterAlpha) {
+        if (triangleAlpha < 0.0f || triangleAlpha > 1.0f ||
+            letterAlpha < 0.0f || letterAlpha > 1.0f) {
+            throw std::invalid_argument(
+                "Regra de opacidade inválida: valores alfa devem estar em [0.0, 1.0].");
+        }
+        if (triangleAlpha <= letterAlpha) {
+            throw std::invalid_argument(
+                "Regra de visibilidade violada: o triângulo precisa ter opacidade "
+                "estritamente maior que a da letra do nome.");
+        }
+        triangleAlpha_ = triangleAlpha;
+        letterAlpha_ = letterAlpha;
+    }
+
+    // Calcula a cor resultante teórica pela equação Porter-Duff Over (C_src sobre C_dst).
+    // Para que serve: documentar e verificar numericamente o peso visual de cada
+    //   camada na composição final.
+    // Como funciona: aplica `a_src * C_src + (1 - a_src) * C_dst` canal a canal.
+    static std::array<float, 3> evaluatePorterDuffOver(const std::array<float, 3>& dstRgb,
+                                                       const std::array<float, 3>& srcRgb,
+                                                       float srcAlpha) {
+        return {
+            srcAlpha * srcRgb[0] + (1.0f - srcAlpha) * dstRgb[0],
+            srcAlpha * srcRgb[1] + (1.0f - srcAlpha) * dstRgb[1],
+            srcAlpha * srcRgb[2] + (1.0f - srcAlpha) * dstRgb[2],
+        };
+    }
+
+    // Retorna a cor de limpeza (fundo escuro) aplicada no início do RenderPass.
+    const std::array<float, 4>& clearColor() const { return clearColor_; }
+
+    // Retorna a opacidade alta do triângulo RGB (padrão 0.95).
+    float triangleAlpha() const { return triangleAlpha_; }
+
+    // Retorna a opacidade baixa da letra "J" (padrão 0.20).
+    float letterAlpha() const { return letterAlpha_; }
+
+    // Retorna a razão de dominância entre a opacidade do triângulo e a da letra.
+    // Para que serve: quantificar o quanto o triângulo é mais opaco que a letra.
+    // Como funciona: divide `triangleAlpha_` por `letterAlpha_` (ex.: 0.95 / 0.20 = 4.75x).
+    float dominanceRatio() const {
+        return (letterAlpha_ > 0.0f) ? (triangleAlpha_ / letterAlpha_) : std::numeric_limits<float>::infinity();
+    }
+
+    // Retorna o componente vermelho da cor base da letra "J".
+    float letterR() const { return letterRgb_[0]; }
+
+    // Retorna o componente verde da cor base da letra "J".
+    float letterG() const { return letterRgb_[1]; }
+
+    // Retorna o componente azul da cor base da letra "J".
+    float letterB() const { return letterRgb_[2]; }
+
+private:
+    std::array<float, 4> clearColor_; // Cor RGBA do fundo azul-escuro da cena
+    std::array<float, 3> letterRgb_;  // Cor RGB branco-marfim suave da letra "J"
+    float triangleAlpha_ = 0.95f;     // Alta opacidade: garante triângulo dominante
+    float letterAlpha_ = 0.20f;       // Baixa opacidade: garante letra translúcida sutil
+};
+
+// ----------------------------------------------------------------------------
+// Classe que encapsula a regra de preservação da proporção (Aspect Ratio).
+// Para que serve: evitar que o triângulo e a letra "J" fiquem esticados ou
+//   achatados quando a janela tiver largura diferente da altura.
+// Como funciona: calcula um par `(scaleX, scaleY)` enviado via Push Constants ao
+//   Vertex Shader, comprimindo o eixo maior na razão do eixo menor para manter
+//   escala isotrópica 1:1 no espaço normalizado (NDC).
+// ----------------------------------------------------------------------------
+class AspectRatioRule {
+public:
+    // Constrói o fator de escala a partir das dimensões atuais da imagem da Swapchain.
+    // Para que serve: encapsular a matemática de correção de aspecto por quadro.
+    // Como funciona: protege contra dimensões nulas usando `std::max(1u, ...)` e
+    //   calcula `h/w` em X se a janela for larga, ou `w/h` em Y se for alta.
+    explicit AspectRatioRule(VkExtent2D extent) {
+        const float w = static_cast<float>(std::max(1u, extent.width));
+        const float h = static_cast<float>(std::max(1u, extent.height));
+        scale_[0] = (w >= h) ? (h / w) : 1.0f;
+        scale_[1] = (w >= h) ? 1.0f : (w / h);
+    }
+
+    // Retorna ponteiro para o vetor `float[2]` consumido por `vkCmdPushConstants`.
+    const float* data() const { return scale_.data(); }
+
+    // Retorna o tamanho em bytes da carga de Push Constants (8 bytes).
+    static constexpr uint32_t sizeBytes() { return static_cast<uint32_t>(sizeof(scale_)); }
+
+private:
+    std::array<float, 2> scale_{1.0f, 1.0f}; // Fatores multiplicativos (scaleX, scaleY)
+};
+
+// ----------------------------------------------------------------------------
+// Classe que encapsula a regra de Alpha Blending em hardware da GPU.
+// Para que serve: configurar o estágio Color Blending do Graphics Pipeline para
+//   combinar fragmentos translúcidos sobre o conteúdo já presente no framebuffer.
+// Como funciona: gera a estrutura `VkPipelineColorBlendAttachmentState` com a
+//   equação Porter-Duff "Over" para canais RGB:
+//     RGB_final = (alpha_src * RGB_src) + ((1 - alpha_src) * RGB_dst)
+//   mantendo o canal alfa de destino preservado (`0 * A_src + 1 * A_dst`).
+// ----------------------------------------------------------------------------
+class BlendRule {
+public:
+    // Constrói a configuração Vulkan de mistura de cores para o anexo do framebuffer.
+    // Para que serve: isolar os fatores e operações de blending em um objeto reutilizável.
+    // Como funciona: preenche `VkPipelineColorBlendAttachmentState` com
+    //   `SRC_ALPHA`, `ONE_MINUS_SRC_ALPHA` e `VK_BLEND_OP_ADD`.
+    static VkPipelineColorBlendAttachmentState createAlphaOverAttachment() {
+        VkPipelineColorBlendAttachmentState attachment{};
+        attachment.blendEnable = VK_TRUE;
+        attachment.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
+        attachment.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+        attachment.colorBlendOp = VK_BLEND_OP_ADD;
+        attachment.srcAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
+        attachment.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+        attachment.alphaBlendOp = VK_BLEND_OP_ADD;
+        attachment.colorWriteMask =
+            VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
+            VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+        return attachment;
+    }
+};
+
+// ----------------------------------------------------------------------------
+// Classe base abstrata para qualquer regra de construção geométrica 2D.
+// Para que serve: definir um contrato polimórfico único para todas as formas
+//   renderizáveis da cena, permitindo compor camadas de maneira extensível.
+// Como funciona: cada classe derivada implementa `buildVertices()`, `name()` e
+//   `opacity()`, reutilizando os métodos protegidos `appendTriangle()` e
+//   `appendQuad()` para gerar triângulos no padrão `VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST`.
+// ----------------------------------------------------------------------------
+class RenderableShape {
+public:
+    // Destrutor virtual necessário para exclusão polimórfica via ponteiro base.
+    virtual ~RenderableShape() = default;
+
+    // Gera e anexa os vértices desta forma ao vetor de saída `out`.
+    virtual void buildVertices(std::vector<Vertex>& out) const = 0;
+
+    // Retorna o nome descritivo da camada geométrica.
+    virtual const char* name() const = 0;
+
+    // Retorna a opacidade [0..1] associada a esta forma para validação de camada.
+    virtual float opacity() const = 0;
+
+protected:
+    // Adiciona um triângulo definido por 3 vértices completos ao buffer de saída.
+    // Para que serve: primitiva elementar emitida para a topologia TRIANGLE_LIST.
+    // Como funciona: insere v0, v1 e v2 sequencialmente no vetor `out`.
+    static void appendTriangle(std::vector<Vertex>& out,
+                               const Vertex& v0,
+                               const Vertex& v1,
+                               const Vertex& v2) {
+        out.push_back(v0);
+        out.push_back(v1);
+        out.push_back(v2);
+    }
+
+    // Decompõe um retângulo alinhado aos eixos [x0..x1] x [y0..y1] em 2 triângulos.
+    // Para que serve: construir barras retangulares na GPU, já que o rasterizador
+    //   opera sobre triângulos e não sobre quadriláteros nativos.
+    // Como funciona: define os 4 cantos do retângulo com a mesma cor RGBA e
+    //   divide pela diagonal (x0,y0)-(x1,y1), emitindo 6 vértices (2 triângulos).
+    static void appendQuad(std::vector<Vertex>& out,
+                           float x0, float y0,
+                           float x1, float y1,
+                           float r, float g, float b, float a) {
+        const Vertex topLeft{x0, y0, r, g, b, a};
+        const Vertex topRight{x1, y0, r, g, b, a};
+        const Vertex bottomRight{x1, y1, r, g, b, a};
+        const Vertex bottomLeft{x0, y1, r, g, b, a};
+
+        appendTriangle(out, topLeft, topRight, bottomRight);
+        appendTriangle(out, topLeft, bottomRight, bottomLeft);
+    }
+};
+
+// ----------------------------------------------------------------------------
+// Classe com a regra de construção do Triângulo RGB interpolado.
+// Para que serve: encapsular as coordenadas canônicas do triângulo, as cores
+//   primárias aditivas nos vértices e a regra de alta opacidade da cena.
+// Como funciona: lê `rule.triangleAlpha()` (0.95 por padrão) e constrói um
+//   triângulo equilátero aproximado com topo Vermelho (R), base direita Verde (G)
+//   e base esquerda Azul (B). Durante a rasterização na GPU, o hardware interpola
+//   essas cores por coordenadas baricêntricas em cada pixel interno.
+// ----------------------------------------------------------------------------
+class RgbTriangleShape final : public RenderableShape {
+public:
+    // Constrói a forma do triângulo vinculada à regra de visibilidade vigente.
+    // Para que serve: garantir que o triângulo receba sempre a alta opacidade
+    //   definida em `OpacityVisibilityRule`.
+    // Como funciona: copia `rule.triangleAlpha()` para o membro privado `alpha_`.
+    explicit RgbTriangleShape(const OpacityVisibilityRule& rule)
+        : alpha_(rule.triangleAlpha()) {}
+
+    // Identifica a camada como o triângulo RGB dominante da cena.
+    const char* name() const override { return "Triângulo RGB Dominante"; }
+
+    // Informa a opacidade aplicada aos 3 vértices do triângulo.
+    float opacity() const override { return alpha_; }
+
+    // Emite os 3 vértices RGB com alta opacidade para o Vertex Buffer.
+    // Para que serve: construir a geometria principal da cena.
+    // Como funciona: chama `appendTriangle()` com Vermelho no topo (0.00, -0.68),
+    //   Verde à direita (0.75, 0.62) e Azul à esquerda (-0.75, 0.62).
+    void buildVertices(std::vector<Vertex>& out) const override {
+        appendTriangle(
+            out,
+            Vertex{ 0.00f, -0.68f, 1.0f, 0.0f, 0.0f, alpha_}, // Topo: Vermelho puro (R)
+            Vertex{ 0.75f,  0.62f, 0.0f, 1.0f, 0.0f, alpha_}, // Base direita: Verde puro (G)
+            Vertex{-0.75f,  0.62f, 0.0f, 0.0f, 1.0f, alpha_}  // Base esquerda: Azul puro (B)
+        );
+    }
+
+private:
+    float alpha_; // Opacidade alta do triângulo (0.95), tornando-o o elemento mais visível
+};
+
+// ----------------------------------------------------------------------------
+// Classe com a regra de construção geométrica da letra "J" (inicial de Javier).
+// Para que serve: modelar a letra "J" por composição analítica de primitivas
+//   2D (barras retangulares + arco semicircular discretizado em triângulos) e
+//   aplicar a baixa opacidade determinada por `OpacityVisibilityRule`.
+// Como funciona: centraliza todos os parâmetros dimensionais na struct privada
+//   `GeometrySpec` e decompõe a letra em 4 partes ordenadas: barra superior,
+//   haste vertical, arco inferior em "U" (24 segmentos) e ponta esquerda.
+// ----------------------------------------------------------------------------
+class LetterJShape final : public RenderableShape {
+public:
+    // Constrói a forma da letra "J" aplicando cor e baixa opacidade da regra.
+    // Para que serve: assegurar que a letra seja desenhada como marca sutil e
+    //   translúcida sobre o triângulo, nunca mais opaca que ele.
+    // Como funciona: extrai RGB e `letterAlpha()` de `OpacityVisibilityRule`.
+    explicit LetterJShape(const OpacityVisibilityRule& rule)
+        : r_(rule.letterR()),
+          g_(rule.letterG()),
+          b_(rule.letterB()),
+          alpha_(rule.letterAlpha()) {}
+
+    // Identifica a camada como a letra "J" translúcida.
+    const char* name() const override { return "Letra J Translúcida"; }
+
+    // Informa a baixa opacidade aplicada a todos os vértices da letra.
+    float opacity() const override { return alpha_; }
+
+    // Constrói todas as partes geométricas da letra "J" e as anexa em `out`.
+    // Para que serve: gerar a malha triangular completa da inicial do nome.
+    // Como funciona: executa em sequência as quatro sub-regras construtivas.
+    void buildVertices(std::vector<Vertex>& out) const override {
+        buildTopBar(out);
+        buildVerticalStem(out);
+        buildHookArc(out);
+        buildLeftTip(out);
+    }
+
+private:
+    // Especificação paramétrica da geometria da letra "J" em coordenadas normalizadas.
+    // Para que serve: documentar e concentrar as dimensões exatas de cada traço.
+    struct GeometrySpec {
+        static constexpr float kTopBarX0 = -0.06f;      // Limite esquerdo da barra superior
+        static constexpr float kTopBarY0 = -0.28f;      // Borda superior da barra superior
+        static constexpr float kTopBarX1 =  0.20f;      // Limite direito da barra superior
+        static constexpr float kTopBarY1 = -0.20f;      // Borda inferior da barra superior
+
+        static constexpr float kStemX0 = 0.05f;         // Limite esquerdo da haste vertical
+        static constexpr float kStemY0 = -0.20f;        // Topo da haste (conecta à barra)
+        static constexpr float kStemX1 = 0.14f;         // Limite direito da haste vertical
+        static constexpr float kStemY1 =  0.24f;        // Base da haste (início do arco)
+
+        static constexpr float kArcCenterX = -0.055f;   // Centro X do semicírculo inferior
+        static constexpr float kArcCenterY =  0.24f;    // Centro Y do semicírculo inferior
+        static constexpr float kArcInnerR = 0.105f;     // Raio interno da curva em "U"
+        static constexpr float kArcOuterR = 0.195f;     // Raio externo da curva em "U"
+        static constexpr int kArcSegments = 24;         // Quantidade de fatias angulares do arco
+        static constexpr float kPi = 3.14159265358979323846f; // Constante pi em precisão float
+
+        static constexpr float kTipX0 = -0.25f;         // Limite esquerdo da ponta do gancho
+        static constexpr float kTipY0 =  0.18f;         // Topo da ponta esquerda do gancho
+        static constexpr float kTipX1 = -0.16f;         // Limite direito da ponta do gancho
+        static constexpr float kTipY1 =  0.24f;         // Base da ponta (encontra o arco em pi)
+    };
+
+    float r_;     // Componente vermelho da letra "J"
+    float g_;     // Componente verde da letra "J"
+    float b_;     // Componente azul da letra "J"
+    float alpha_; // Baixa opacidade (0.20) para manter o triângulo dominante
+
+    // Constrói a barra horizontal superior da letra "J".
+    // Para que serve: formar a serifa/topo característico da letra "J".
+    // Como funciona: emite 1 quadrilátero (2 triângulos) via `appendQuad()`.
+    void buildTopBar(std::vector<Vertex>& out) const {
+        appendQuad(out,
+                   GeometrySpec::kTopBarX0, GeometrySpec::kTopBarY0,
+                   GeometrySpec::kTopBarX1, GeometrySpec::kTopBarY1,
+                   r_, g_, b_, alpha_);
+    }
+
+    // Constrói a haste vertical direita ligando a barra superior ao gancho.
+    // Para que serve: formar o corpo vertical principal da letra "J".
+    // Como funciona: emite 1 quadrilátero (2 triângulos) contínuo abaixo da barra.
+    void buildVerticalStem(std::vector<Vertex>& out) const {
+        appendQuad(out,
+                   GeometrySpec::kStemX0, GeometrySpec::kStemY0,
+                   GeometrySpec::kStemX1, GeometrySpec::kStemY1,
+                   r_, g_, b_, alpha_);
+    }
+
+    // Constrói a curva inferior em forma de "U" por discretização angular.
+    // Para que serve: suavizar o gancho da letra "J" usando apenas triângulos.
+    // Como funciona: divide o intervalo angular [0, pi] em 24 fatias; em cada
+    //   fatia [a0, a1], projeta pontos nos raios interno e externo com cos/sin
+    //   e gera 2 triângulos formando um trapézio do anel circular.
+    void buildHookArc(std::vector<Vertex>& out) const {
+        for (int i = 0; i < GeometrySpec::kArcSegments; ++i) {
+            const float a0 = GeometrySpec::kPi * static_cast<float>(i) /
+                             static_cast<float>(GeometrySpec::kArcSegments);
+            const float a1 = GeometrySpec::kPi * static_cast<float>(i + 1) /
+                             static_cast<float>(GeometrySpec::kArcSegments);
+
+            const float c0 = std::cos(a0);
+            const float s0 = std::sin(a0);
+            const float c1 = std::cos(a1);
+            const float s1 = std::sin(a1);
+
+            const Vertex inner0{
+                GeometrySpec::kArcCenterX + GeometrySpec::kArcInnerR * c0,
+                GeometrySpec::kArcCenterY + GeometrySpec::kArcInnerR * s0,
+                r_, g_, b_, alpha_
+            };
+            const Vertex outer0{
+                GeometrySpec::kArcCenterX + GeometrySpec::kArcOuterR * c0,
+                GeometrySpec::kArcCenterY + GeometrySpec::kArcOuterR * s0,
+                r_, g_, b_, alpha_
+            };
+            const Vertex inner1{
+                GeometrySpec::kArcCenterX + GeometrySpec::kArcInnerR * c1,
+                GeometrySpec::kArcCenterY + GeometrySpec::kArcInnerR * s1,
+                r_, g_, b_, alpha_
+            };
+            const Vertex outer1{
+                GeometrySpec::kArcCenterX + GeometrySpec::kArcOuterR * c1,
+                GeometrySpec::kArcCenterY + GeometrySpec::kArcOuterR * s1,
+                r_, g_, b_, alpha_
+            };
+
+            appendTriangle(out, inner0, outer0, outer1);
+            appendTriangle(out, inner0, outer1, inner1);
+        }
+    }
+
+    // Constrói a ponta vertical esquerda de acabamento do gancho da letra "J".
+    // Para que serve: fechar a extremidade esquerda da curva em "U".
+    // Como funciona: posiciona um pequeno retângulo conectado ao término do arco.
+    void buildLeftTip(std::vector<Vertex>& out) const {
+        appendQuad(out,
+                   GeometrySpec::kTipX0, GeometrySpec::kTipY0,
+                   GeometrySpec::kTipX1, GeometrySpec::kTipY1,
+                   r_, g_, b_, alpha_);
+    }
+};
+
+// ----------------------------------------------------------------------------
+// Classe compositora da cena em camadas ordenadas (Algoritmo do Pintor).
+// Para que serve: organizar a ordem exata de desenho das primitivas 2D na GPU,
+//   assegurando que a regra de opacidade produza o resultado visual correto.
+// Como funciona: em composição por Alpha Blending sem Z-buffer, a ordem de
+//   emissão dos vértices determina quem fica atrás (C_dst) e quem fica na
+//   frente (C_src). `createDefaultScene()` adiciona:
+//     1º) RgbTriangleShape (alta opacidade = 0.95) -> base dominante e nítida
+//     2º) LetterJShape (baixa opacidade = 0.20)    -> camada translúcida sutil
+//   Além disso, valida que a camada base possui maior opacidade que as camadas
+//   sobrepostas, garantindo que o triângulo seja sempre o mais visível.
+// ----------------------------------------------------------------------------
+class SceneComposer {
+public:
+    // Adiciona uma nova camada geométrica ao final da sequência de renderização.
+    // Para que serve: empilhar formas da mais distante (fundo) para a mais próxima.
+    // Como funciona: transfere a posse do ponteiro `std::unique_ptr<RenderableShape>`.
+    void addLayer(std::unique_ptr<RenderableShape> shape) {
+        if (!shape) {
+            throw std::invalid_argument("Camada nula não pode ser adicionada à cena.");
+        }
+        layers_.push_back(std::move(shape));
+    }
+
+    // Gera e concatena todos os vértices das camadas na ordem registrada.
+    // Para que serve: produzir um único buffer linear consumido por `vkCmdDraw()`.
+    // Como funciona: pré-reserva espaço no vetor e invoca `buildVertices()` em
+    //   cada camada na ordem exata de inserção (Algoritmo do Pintor).
+    std::vector<Vertex> buildAllVertices() const {
+        std::vector<Vertex> vertices;
+        vertices.reserve(256);
+        for (const auto& layer : layers_) {
+            layer->buildVertices(vertices);
+        }
+        return vertices;
+    }
+
+    // Retorna o resumo textual das camadas registradas e suas opacidades.
+    // Para que serve: permitir inspeção/log da hierarquia visual no terminal.
+    void printLayerSummary(std::ostream& os, const OpacityVisibilityRule& rule) const {
+        os << "Composição da cena (Algoritmo do Pintor, razão de dominância "
+           << rule.dominanceRatio() << "x):\n";
+        for (size_t i = 0; i < layers_.size(); ++i) {
+            os << "  Camada " << (i + 1) << ": " << layers_[i]->name()
+               << " | opacidade alpha = " << layers_[i]->opacity() << '\n';
+        }
+    }
+
+    // Constrói a cena padrão obedecendo estritamente às regras de visibilidade.
+    // Para que serve: centralizar a montagem oficial (Triângulo RGB + Letra J).
+    // Como funciona: instancia primeiro `RgbTriangleShape(rule)` e depois
+    //   `LetterJShape(rule)`, validando que a primeira camada é mais opaca que
+    //   a segunda antes de retornar o compositor.
+    static SceneComposer createDefaultScene(const OpacityVisibilityRule& rule) {
+        SceneComposer composer;
+        auto triangle = std::make_unique<RgbTriangleShape>(rule);
+        auto letterJ = std::make_unique<LetterJShape>(rule);
+
+        if (triangle->opacity() <= letterJ->opacity()) {
+            throw std::logic_error(
+                "Inconsistência de composição: o triângulo precisa ser mais opaco que a letra.");
+        }
+
+        composer.addLayer(std::move(triangle));
+        composer.addLayer(std::move(letterJ));
+        return composer;
+    }
+
+private:
+    std::vector<std::unique_ptr<RenderableShape>> layers_; // Lista ordenada de camadas 2D
+};
+
+// ----------------------------------------------------------------------------
+// Utilitário de verificação de erros da API Vulkan.
+// Para que serve: interromper imediatamente a execução com diagnóstico claro
+//   sempre que qualquer chamada Vulkan retornar código diferente de VK_SUCCESS.
+// Como funciona: testa `res != VK_SUCCESS` e lança `std::runtime_error` com o
+//   nome da função e o código numérico `VkResult`.
+// ----------------------------------------------------------------------------
+static void vkCheck(VkResult res, const char* what) {
+    if (res != VK_SUCCESS) {
+        throw std::runtime_error(std::string("Erro Vulkan em ") + what +
+                                 " (código " + std::to_string(res) + ")");
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Classe que armazena os índices das famílias de filas da GPU.
+// Para que serve: guardar qual família de filas executa comandos gráficos
+//   (rasterização) e qual apresenta imagens na janela X11.
+// Como funciona: inicializa ambos os índices com `UINT32_MAX` (sentinela de
+//   inválido) e fornece `isComplete()` para validar a seleção da GPU.
+// ----------------------------------------------------------------------------
+class QueueFamilyIndices {
+public:
+    static constexpr uint32_t kInvalidIndex = UINT32_MAX; // Sentinela para índice não encontrado
+
+    uint32_t graphics = kInvalidIndex; // Índice da família com suporte a VK_QUEUE_GRAPHICS_BIT
+    uint32_t present = kInvalidIndex;  // Índice da família com suporte de apresentação na Surface
+
+    // Verifica se tanto a fila gráfica quanto a fila de apresentação foram encontradas.
+    bool isComplete() const {
+        return graphics != kInvalidIndex && present != kInvalidIndex;
+    }
+};
+
+// ----------------------------------------------------------------------------
+// Classe que encapsula o contexto central do Vulkan.
+// Para que serve: isolar a inicialização da `VkInstance`, criação da superfície
+//   X11 (`VkSurfaceKHR`), seleção da melhor GPU física (`VkPhysicalDevice`) e
+//   criação do dispositivo lógico (`VkDevice`) com suas filas de execução.
+// Como funciona: executa a sequência obrigatória do Vulkan em `init()` e
+//   desmonta tudo na ordem inversa em `cleanup()`.
+// ----------------------------------------------------------------------------
+class VulkanContext {
+public:
+    // Inicializa todos os objetos centrais do Vulkan ligados à janela X11.
+    // Para que serve: preparar a GPU para criar Swapchain, Pipeline e Buffers.
+    // Como funciona: chama createInstance -> createSurface -> pickPhysicalDevice
+    //   -> createLogicalDevice.
+    void init(const x11::X11Window& window) {
+        createInstance();
+        createSurface(window);
+        pickPhysicalDevice();
+        createLogicalDevice();
+    }
+
+    // Libera Device, Surface e Instance na ordem inversa da criação.
+    // Para que serve: evitar erros de validação ao encerrar o programa.
+    // Como funciona: testa cada handle contra `VK_NULL_HANDLE` antes de destruir.
+    void cleanup() {
+        if (device_ != VK_NULL_HANDLE) {
+            vkDestroyDevice(device_, nullptr);
+            device_ = VK_NULL_HANDLE;
+        }
+        if (surface_ != VK_NULL_HANDLE) {
+            vkDestroySurfaceKHR(instance_, surface_, nullptr);
+            surface_ = VK_NULL_HANDLE;
+        }
+        if (instance_ != VK_NULL_HANDLE) {
+            vkDestroyInstance(instance_, nullptr);
+            instance_ = VK_NULL_HANDLE;
+        }
+    }
+
+    // Encontra o índice de um tipo de memória da GPU compatível com os requisitos.
+    // Para que serve: localizar um heap de memória visível pela CPU
+    //   (HOST_VISIBLE | HOST_COHERENT) para o Vertex Buffer.
+    // Como funciona: consulta `vkGetPhysicalDeviceMemoryProperties()` e verifica
+    //   simultaneamente a máscara de bits `typeFilter` e `properties`.
+    uint32_t findMemoryType(uint32_t typeFilter, VkMemoryPropertyFlags properties) const {
+        VkPhysicalDeviceMemoryProperties memProps{};
+        vkGetPhysicalDeviceMemoryProperties(physicalDevice_, &memProps);
+
+        for (uint32_t i = 0; i < memProps.memoryTypeCount; ++i) {
+            if ((typeFilter & (1u << i)) &&
+                (memProps.memoryTypes[i].propertyFlags & properties) == properties) {
+                return i;
+            }
+        }
+        throw std::runtime_error("Tipo de memória Vulkan compatível não encontrado.");
+    }
+
+    // Retorna o handle da instância Vulkan.
+    VkInstance instance() const { return instance_; }
+
+    // Retorna o handle da superfície de apresentação ligada à janela X11.
+    VkSurfaceKHR surface() const { return surface_; }
+
+    // Retorna o handle da GPU física selecionada.
+    VkPhysicalDevice physicalDevice() const { return physicalDevice_; }
+
+    // Retorna o handle do dispositivo lógico usado para criar recursos Vulkan.
+    VkDevice device() const { return device_; }
+
+    // Retorna os índices das famílias de filas selecionadas.
+    const QueueFamilyIndices& queueFamilies() const { return queueFamilies_; }
+
+    // Retorna a fila onde os Command Buffers gráficos são submetidos.
+    VkQueue graphicsQueue() const { return graphicsQueue_; }
+
+    // Retorna a fila usada para apresentar imagens da Swapchain na tela.
+    VkQueue presentQueue() const { return presentQueue_; }
+
+private:
+    VkInstance instance_ = VK_NULL_HANDLE;             // Conexão principal da aplicação com o loader Vulkan
+    VkSurfaceKHR surface_ = VK_NULL_HANDLE;            // Abstração Vulkan da janela X11 para exibição
+    VkPhysicalDevice physicalDevice_ = VK_NULL_HANDLE; // GPU física escolhida no sistema
+    VkDevice device_ = VK_NULL_HANDLE;                 // Interface lógica da GPU escolhida
+    QueueFamilyIndices queueFamilies_{};               // Índices de filas gráfica e de apresentação
+    VkQueue graphicsQueue_ = VK_NULL_HANDLE;           // Fila de comandos gráficos
+    VkQueue presentQueue_ = VK_NULL_HANDLE;            // Fila de apresentação na tela
+
+    // Procura famílias de filas que suportem comandos gráficos e apresentação X11.
+    // Para que serve: mapear quais filas da GPU podem desenhar e exibir quadros.
+    // Como funciona: enumera as famílias via `vkGetPhysicalDeviceQueueFamilyProperties`,
+    //   verifica o bit `VK_QUEUE_GRAPHICS_BIT` e testa `vkGetPhysicalDeviceSurfaceSupportKHR`,
+    //   dando preferência a uma única família que suporte ambos.
+    static QueueFamilyIndices findQueueFamilies(VkPhysicalDevice device, VkSurfaceKHR surface) {
+        QueueFamilyIndices indices;
+
+        uint32_t count = 0;
+        vkGetPhysicalDeviceQueueFamilyProperties(device, &count, nullptr);
+        std::vector<VkQueueFamilyProperties> families(count);
+        vkGetPhysicalDeviceQueueFamilyProperties(device, &count, families.data());
+
+        for (uint32_t i = 0; i < count; ++i) {
+            if (families[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) {
+                indices.graphics = i;
+            }
+
+            VkBool32 presentSupport = VK_FALSE;
+            vkGetPhysicalDeviceSurfaceSupportKHR(device, i, surface, &presentSupport);
+            if (presentSupport == VK_TRUE) {
+                indices.present = i;
+            }
+
+            // Prefere uma única família capaz de desenhar e apresentar na janela.
+            if ((families[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) && presentSupport == VK_TRUE) {
+                indices.graphics = i;
+                indices.present = i;
+                break;
+            }
+        }
+
+        return indices;
+    }
+
+    // Verifica se a GPU física possui a extensão obrigatória `VK_KHR_swapchain`.
+    // Para que serve: garantir que a GPU possa enviar quadros para uma janela.
+    // Como funciona: compara o nome de cada extensão disponível com `VK_KHR_SWAPCHAIN_EXTENSION_NAME`.
+    static bool supportsSwapchainExtension(VkPhysicalDevice device) {
+        uint32_t extCount = 0;
+        vkEnumerateDeviceExtensionProperties(device, nullptr, &extCount, nullptr);
+        std::vector<VkExtensionProperties> exts(extCount);
+        vkEnumerateDeviceExtensionProperties(device, nullptr, &extCount, exts.data());
+
+        for (const auto& ext : exts) {
+            if (std::strcmp(ext.extensionName, VK_KHR_SWAPCHAIN_EXTENSION_NAME) == 0) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Cria a VkInstance habilitando extensões de superfície X11 e portabilidade.
+    // Para que serve: inicializar o driver Vulkan para esta aplicação.
+    // Como funciona: preenche `VkApplicationInfo` (Vulkan 1.0), solicita
+    //   `VK_KHR_surface` e `VK_KHR_xlib_surface`, e habilita portabilidade se disponível.
+    void createInstance() {
+        VkApplicationInfo appInfo{};
+        appInfo.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
+        appInfo.pApplicationName = "Triangulo RGB Dominante com Letra J";
+        appInfo.applicationVersion = VK_MAKE_VERSION(1, 0, 0);
+        appInfo.pEngineName = "Sem Engine";
+        appInfo.engineVersion = VK_MAKE_VERSION(1, 0, 0);
+        appInfo.apiVersion = VK_API_VERSION_1_0;
+
+        std::vector<const char*> extensions = {
+            VK_KHR_SURFACE_EXTENSION_NAME,
+            VK_KHR_XLIB_SURFACE_EXTENSION_NAME,
+        };
+
+        uint32_t availCount = 0;
+        vkEnumerateInstanceExtensionProperties(nullptr, &availCount, nullptr);
+        std::vector<VkExtensionProperties> availExts(availCount);
+        vkEnumerateInstanceExtensionProperties(nullptr, &availCount, availExts.data());
+
+        VkInstanceCreateFlags flags = 0;
+        for (const auto& ext : availExts) {
+            if (std::strcmp(ext.extensionName, VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME) == 0) {
+                extensions.push_back(VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME);
+                flags |= VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR;
+                break;
+            }
+        }
+
+        VkInstanceCreateInfo createInfo{};
+        createInfo.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+        createInfo.flags = flags;
+        createInfo.pApplicationInfo = &appInfo;
+        createInfo.enabledExtensionCount = static_cast<uint32_t>(extensions.size());
+        createInfo.ppEnabledExtensionNames = extensions.data();
+
+        vkCheck(vkCreateInstance(&createInfo, nullptr, &instance_), "vkCreateInstance");
+    }
+
+    // Liga a janela X11 ao objeto `VkSurfaceKHR` para apresentação de imagens.
+    // Para que serve: conectar a janela do sistema operacional ao Vulkan.
+    // Como funciona: passa `window.display()` e `window.window()` para `vkCreateXlibSurfaceKHR`.
+    void createSurface(const x11::X11Window& window) {
+        VkXlibSurfaceCreateInfoKHR surfaceInfo{};
+        surfaceInfo.sType = VK_STRUCTURE_TYPE_XLIB_SURFACE_CREATE_INFO_KHR;
+        surfaceInfo.dpy = window.display();
+        surfaceInfo.window = window.window();
+
+        vkCheck(vkCreateXlibSurfaceKHR(instance_, &surfaceInfo, nullptr, &surface_),
+                "vkCreateXlibSurfaceKHR");
+    }
+
+    // Avalia e escolhe a GPU física mais adequada (priorizando GPU dedicada).
+    // Para que serve: selecionar o adaptador gráfico que executará a renderização.
+    // Como funciona: enumera dispositivos, filtra os que possuem swapchain, filas
+    //   completas e formatos/modos de superfície válidos, e pontua por tipo
+    //   (Discreta = 100 > Integrada = 50 > Virtual = 20 > Outra/CPU = 1).
+    void pickPhysicalDevice() {
+        uint32_t deviceCount = 0;
+        vkEnumeratePhysicalDevices(instance_, &deviceCount, nullptr);
+        if (deviceCount == 0) {
+            throw std::runtime_error("Nenhuma GPU com suporte ao Vulkan encontrada.");
+        }
+
+        std::vector<VkPhysicalDevice> devices(deviceCount);
+        vkEnumeratePhysicalDevices(instance_, &deviceCount, devices.data());
+
+        int bestScore = -1;
+        for (VkPhysicalDevice candidate : devices) {
+            if (!supportsSwapchainExtension(candidate)) {
+                continue;
+            }
+
+            const QueueFamilyIndices indices = findQueueFamilies(candidate, surface_);
+            if (!indices.isComplete()) {
+                continue;
+            }
+
+            uint32_t formatCount = 0;
+            uint32_t modeCount = 0;
+            vkGetPhysicalDeviceSurfaceFormatsKHR(candidate, surface_, &formatCount, nullptr);
+            vkGetPhysicalDeviceSurfacePresentModesKHR(candidate, surface_, &modeCount, nullptr);
+            if (formatCount == 0 || modeCount == 0) {
+                continue;
+            }
+
+            VkPhysicalDeviceProperties props{};
+            vkGetPhysicalDeviceProperties(candidate, &props);
+
+            int score = 1;
+            if (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) {
+                score = 100;
+            } else if (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU) {
+                score = 50;
+            } else if (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU) {
+                score = 20;
+            }
+
+            if (score > bestScore) {
+                bestScore = score;
+                physicalDevice_ = candidate;
+                queueFamilies_ = indices;
+            }
+        }
+
+        if (physicalDevice_ == VK_NULL_HANDLE) {
+            throw std::runtime_error("Nenhuma GPU compatível com Swapchain encontrada.");
+        }
+
+        VkPhysicalDeviceProperties chosenProps{};
+        vkGetPhysicalDeviceProperties(physicalDevice_, &chosenProps);
+        std::cout << "Renderizando em tempo real com Vulkan na GPU: "
+                  << chosenProps.deviceName << '\n';
+        std::cout << "Pressione ESC, Q ou feche a janela para sair.\n";
+    }
+
+    // Cria o dispositivo lógico (`VkDevice`) e obtém os handles das filas.
+    // Para que serve: abrir a interface de trabalho sobre a GPU escolhida.
+    // Como funciona: cria uma fila por índice único (gráficos/apresentação),
+    //   ativa `VK_KHR_swapchain` e recupera `graphicsQueue_` e `presentQueue_`.
+    void createLogicalDevice() {
+        std::vector<uint32_t> uniqueFamilies = {queueFamilies_.graphics};
+        if (queueFamilies_.present != queueFamilies_.graphics) {
+            uniqueFamilies.push_back(queueFamilies_.present);
+        }
+
+        const float queuePriority = 1.0f;
+        std::vector<VkDeviceQueueCreateInfo> queueInfos;
+        for (uint32_t family : uniqueFamilies) {
+            VkDeviceQueueCreateInfo qci{};
+            qci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+            qci.queueFamilyIndex = family;
+            qci.queueCount = 1;
+            qci.pQueuePriorities = &queuePriority;
+            queueInfos.push_back(qci);
+        }
+
+        const char* deviceExtensions[] = {VK_KHR_SWAPCHAIN_EXTENSION_NAME};
+        VkPhysicalDeviceFeatures features{};
+
+        VkDeviceCreateInfo deviceInfo{};
+        deviceInfo.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+        deviceInfo.queueCreateInfoCount = static_cast<uint32_t>(queueInfos.size());
+        deviceInfo.pQueueCreateInfos = queueInfos.data();
+        deviceInfo.enabledExtensionCount = 1;
+        deviceInfo.ppEnabledExtensionNames = deviceExtensions;
+        deviceInfo.pEnabledFeatures = &features;
+
+        vkCheck(vkCreateDevice(physicalDevice_, &deviceInfo, nullptr, &device_), "vkCreateDevice");
+
+        vkGetDeviceQueue(device_, queueFamilies_.graphics, 0, &graphicsQueue_);
+        vkGetDeviceQueue(device_, queueFamilies_.present, 0, &presentQueue_);
+    }
+};
+
+// ----------------------------------------------------------------------------
+// Classe que gerencia a Swapchain, ImageViews e Framebuffers de apresentação.
+// Para que serve: manter a fila circular de imagens que serão desenhadas pela
+//   GPU e exibidas na janela sem tearing, além de reconstruí-las quando o
+//   usuário redimensionar a janela.
+// Como funciona: consulta capacidades da superfície, seleciona formato UNORM
+//   (para blending linear fiel) e modo de apresentação (MAILBOX ou FIFO), cria
+//   a `VkSwapchainKHR`, envolve cada imagem em uma `VkImageView` 2D e vincula
+//   cada view a um `VkFramebuffer` compatível com o `VkRenderPass`.
+// ----------------------------------------------------------------------------
+class VulkanSwapchain {
+public:
+    // Cria a Swapchain e as respectivas ImageViews para a janela atual.
+    // Para que serve: alocar os alvos de renderização na criação ou recriação.
+    // Como funciona: executa `createSwapchain()` seguido de `createImageViews()`.
+    void create(const VulkanContext& ctx, const x11::X11Window& window) {
+        createSwapchain(ctx, window);
+        createImageViews(ctx.device());
+    }
+
+    // Cria um `VkFramebuffer` para cada imagem da Swapchain ligado ao RenderPass.
+    // Para que serve: vincular a ImageView de destino à estrutura esperada pelo
+    //   comando `vkCmdBeginRenderPass()`.
+    // Como funciona: percorre `imageViews_` e chama `vkCreateFramebuffer()` com
+    //   a resolução exata `extent_`.
+    void createFramebuffers(VkDevice device, VkRenderPass renderPass) {
+        framebuffers_.resize(imageViews_.size());
+
+        for (size_t i = 0; i < imageViews_.size(); ++i) {
+            VkFramebufferCreateInfo fbInfo{};
+            fbInfo.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
+            fbInfo.renderPass = renderPass;
+            fbInfo.attachmentCount = 1;
+            fbInfo.pAttachments = &imageViews_[i];
+            fbInfo.width = extent_.width;
+            fbInfo.height = extent_.height;
+            fbInfo.layers = 1;
+
+            vkCheck(vkCreateFramebuffer(device, &fbInfo, nullptr, &framebuffers_[i]),
+                    "vkCreateFramebuffer");
+        }
+    }
+
+    // Reconstrói toda a Swapchain quando a janela muda de tamanho.
+    // Para que serve: adaptar a resolução das imagens sem reiniciar o aplicativo.
+    // Como funciona: aguarda a GPU ficar ociosa (`vkDeviceWaitIdle`), limpa os
+    //   recursos antigos e recria Swapchain, ImageViews e Framebuffers.
+    void recreate(const VulkanContext& ctx, const x11::X11Window& window, VkRenderPass renderPass) {
+        vkDeviceWaitIdle(ctx.device());
+        cleanup(ctx.device());
+        create(ctx, window);
+        createFramebuffers(ctx.device(), renderPass);
+    }
+
+    // Libera Framebuffers, ImageViews e a própria Swapchain.
+    // Para que serve: liberar memória de vídeo associada às imagens de tela.
+    // Como funciona: destrói na ordem inversa de dependência.
+    void cleanup(VkDevice device) {
+        for (VkFramebuffer fb : framebuffers_) {
+            vkDestroyFramebuffer(device, fb, nullptr);
+        }
+        framebuffers_.clear();
+
+        for (VkImageView view : imageViews_) {
+            vkDestroyImageView(device, view, nullptr);
+        }
+        imageViews_.clear();
+
+        if (swapchain_ != VK_NULL_HANDLE) {
+            vkDestroySwapchainKHR(device, swapchain_, nullptr);
+            swapchain_ = VK_NULL_HANDLE;
+        }
+    }
+
+    // Retorna o handle da Swapchain ativa.
+    VkSwapchainKHR handle() const { return swapchain_; }
+
+    // Retorna o formato de pixel escolhido para a Swapchain.
+    VkFormat format() const { return format_; }
+
+    // Retorna a resolução (largura x altura) das imagens da Swapchain.
+    VkExtent2D extent() const { return extent_; }
+
+    // Retorna o Framebuffer correspondente ao índice de imagem adquirido.
+    VkFramebuffer framebuffer(uint32_t index) const { return framebuffers_[index]; }
+
+private:
+    VkSwapchainKHR swapchain_ = VK_NULL_HANDLE;     // Fila de imagens apresentáveis
+    VkFormat format_ = VK_FORMAT_B8G8R8A8_UNORM;     // Formato de cor escolhido
+    VkExtent2D extent_{};                            // Dimensões atuais em pixels
+    std::vector<VkImage> images_;                    // Imagens pertencentes à Swapchain
+    std::vector<VkImageView> imageViews_;            // Visões 2D sobre cada imagem
+    std::vector<VkFramebuffer> framebuffers_;        // Framebuffers associados ao RenderPass
+
+    // Seleciona formato linear UNORM para que o cálculo de opacidade alpha seja fiel.
+    // Para que serve: evitar distorções não-lineares de transparência causadas por
+    //   conversões sRGB automáticas durante o Alpha Blending em hardware.
+    // Como funciona: consulta `vkGetPhysicalDeviceSurfaceFormatsKHR` e busca
+    //   `B8G8R8A8_UNORM` ou `R8G8B8A8_UNORM` no espaço `SRGB_NONLINEAR`.
+    static VkSurfaceFormatKHR chooseSurfaceFormat(const VulkanContext& ctx) {
+        uint32_t count = 0;
+        vkGetPhysicalDeviceSurfaceFormatsKHR(ctx.physicalDevice(), ctx.surface(), &count, nullptr);
+        std::vector<VkSurfaceFormatKHR> formats(count);
+        vkGetPhysicalDeviceSurfaceFormatsKHR(ctx.physicalDevice(), ctx.surface(), &count, formats.data());
+
+        for (const auto& fmt : formats) {
+            if ((fmt.format == VK_FORMAT_B8G8R8A8_UNORM ||
+                 fmt.format == VK_FORMAT_R8G8B8A8_UNORM) &&
+                fmt.colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) {
+                return fmt;
+            }
+        }
+        return formats[0];
+    }
+
+    // Escolhe MAILBOX (baixa latência sem tearing) se disponível, ou FIFO (V-Sync).
+    // Para que serve: definir a política de troca entre buffer frontal e traseiro.
+    // Como funciona: consulta os modos suportados pela superfície e prioriza
+    //   `VK_PRESENT_MODE_MAILBOX_KHR`, usando `VK_PRESENT_MODE_FIFO_KHR` como fallback garantido.
+    static VkPresentModeKHR choosePresentMode(const VulkanContext& ctx) {
+        uint32_t count = 0;
+        vkGetPhysicalDeviceSurfacePresentModesKHR(ctx.physicalDevice(), ctx.surface(), &count, nullptr);
+        std::vector<VkPresentModeKHR> modes(count);
+        vkGetPhysicalDeviceSurfacePresentModesKHR(ctx.physicalDevice(), ctx.surface(), &count, modes.data());
+
+        for (VkPresentModeKHR mode : modes) {
+            if (mode == VK_PRESENT_MODE_MAILBOX_KHR) {
+                return mode;
+            }
+        }
+        return VK_PRESENT_MODE_FIFO_KHR;
+    }
+
+    // Cria a `VkSwapchainKHR` e obtém os handles `VkImage` gerenciados por ela.
+    // Para que serve: inicializar a fila de quadros da janela.
+    // Como funciona: calcula a extensão limitada por `minImageExtent..maxImageExtent`,
+    //   define `minImageCount + 1` imagens (triple buffering quando possível),
+    //   configura compartilhamento entre filas e chama `vkCreateSwapchainKHR()`.
+    void createSwapchain(const VulkanContext& ctx, const x11::X11Window& window) {
+        VkSurfaceCapabilitiesKHR caps{};
+        vkGetPhysicalDeviceSurfaceCapabilitiesKHR(ctx.physicalDevice(), ctx.surface(), &caps);
+
+        const VkSurfaceFormatKHR surfaceFormat = chooseSurfaceFormat(ctx);
+        const VkPresentModeKHR presentMode = choosePresentMode(ctx);
+
+        VkExtent2D extent{};
+        if (caps.currentExtent.width != std::numeric_limits<uint32_t>::max()) {
+            extent = caps.currentExtent;
+        } else {
+            extent.width = std::clamp(window.width(), caps.minImageExtent.width, caps.maxImageExtent.width);
+            extent.height = std::clamp(window.height(), caps.minImageExtent.height, caps.maxImageExtent.height);
+        }
+
+        uint32_t imageCount = caps.minImageCount + 1;
+        if (caps.maxImageCount > 0 && imageCount > caps.maxImageCount) {
+            imageCount = caps.maxImageCount;
+        }
+
+        VkSwapchainCreateInfoKHR createInfo{};
+        createInfo.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR;
+        createInfo.surface = ctx.surface();
+        createInfo.minImageCount = imageCount;
+        createInfo.imageFormat = surfaceFormat.format;
+        createInfo.imageColorSpace = surfaceFormat.colorSpace;
+        createInfo.imageExtent = extent;
+        createInfo.imageArrayLayers = 1;
+        createInfo.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+
+        const auto& qf = ctx.queueFamilies();
+        const uint32_t familyIndices[] = {qf.graphics, qf.present};
+        if (qf.graphics != qf.present) {
+            createInfo.imageSharingMode = VK_SHARING_MODE_CONCURRENT;
+            createInfo.queueFamilyIndexCount = 2;
+            createInfo.pQueueFamilyIndices = familyIndices;
+        } else {
+            createInfo.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        }
+
+        createInfo.preTransform = caps.currentTransform;
+        createInfo.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+        createInfo.presentMode = presentMode;
+        createInfo.clipped = VK_TRUE;
+
+        vkCheck(vkCreateSwapchainKHR(ctx.device(), &createInfo, nullptr, &swapchain_),
+                "vkCreateSwapchainKHR");
+
+        uint32_t actualCount = 0;
+        vkGetSwapchainImagesKHR(ctx.device(), swapchain_, &actualCount, nullptr);
+        images_.resize(actualCount);
+        vkGetSwapchainImagesKHR(ctx.device(), swapchain_, &actualCount, images_.data());
+
+        format_ = surfaceFormat.format;
+        extent_ = extent;
+    }
+
+    // Cria uma `VkImageView` 2D para cada imagem da Swapchain.
+    // Para que serve: descrever ao pipeline como interpretar os pixels de cada `VkImage`.
+    // Como funciona: configura `VK_IMAGE_VIEW_TYPE_2D` com aspecto de cor e 1 nível/camada.
+    void createImageViews(VkDevice device) {
+        imageViews_.resize(images_.size());
+
+        for (size_t i = 0; i < images_.size(); ++i) {
+            VkImageViewCreateInfo viewInfo{};
+            viewInfo.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+            viewInfo.image = images_[i];
+            viewInfo.viewType = VK_IMAGE_VIEW_TYPE_2D;
+            viewInfo.format = format_;
+            viewInfo.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+            viewInfo.subresourceRange.baseMipLevel = 0;
+            viewInfo.subresourceRange.levelCount = 1;
+            viewInfo.subresourceRange.baseArrayLayer = 0;
+            viewInfo.subresourceRange.layerCount = 1;
+
+            vkCheck(vkCreateImageView(device, &viewInfo, nullptr, &imageViews_[i]),
+                    "vkCreateImageView");
+        }
+    }
+};
+
+// ----------------------------------------------------------------------------
+// Classe que encapsula o RenderPass, o PipelineLayout e o Graphics Pipeline.
+// Para que serve: configurar toda a cadeia de processamento da GPU (da leitura
+//   dos vértices até a aplicação do Alpha Blending no framebuffer).
+// Como funciona: cria um RenderPass com limpeza automática de cor, carrega os
+//   shaders SPIR-V embutidos, vincula o layout da classe `Vertex`, ativa
+//   Viewport/Scissor dinâmicos, configura o rasterizador de preenchimento e
+//   aplica a regra `BlendRule::createAlphaOverAttachment()`.
+// ----------------------------------------------------------------------------
+class GraphicsPipeline {
+public:
+    // Constrói o RenderPass e o Graphics Pipeline completos.
+    // Para que serve: preparar o estado completo de renderização da GPU.
+    // Como funciona: chama `createRenderPass()` e `createGraphicsPipeline()`.
+    void create(VkDevice device, VkFormat swapchainFormat) {
+        createRenderPass(device, swapchainFormat);
+        createGraphicsPipeline(device);
+    }
+
+    // Libera Pipeline, PipelineLayout e RenderPass.
+    // Para que serve: desalocar objetos de estado gráfico na GPU.
+    // Como funciona: destrói na ordem inversa à criação verificando `VK_NULL_HANDLE`.
+    void cleanup(VkDevice device) {
+        if (pipeline_ != VK_NULL_HANDLE) {
+            vkDestroyPipeline(device, pipeline_, nullptr);
+            pipeline_ = VK_NULL_HANDLE;
+        }
+        if (layout_ != VK_NULL_HANDLE) {
+            vkDestroyPipelineLayout(device, layout_, nullptr);
+            layout_ = VK_NULL_HANDLE;
+        }
+        if (renderPass_ != VK_NULL_HANDLE) {
+            vkDestroyRenderPass(device, renderPass_, nullptr);
+            renderPass_ = VK_NULL_HANDLE;
+        }
+    }
+
+    // Retorna o handle do RenderPass usado ao iniciar o desenho de cada quadro.
+    VkRenderPass renderPass() const { return renderPass_; }
+
+    // Retorna o handle do PipelineLayout (usado para enviar Push Constants).
+    VkPipelineLayout layout() const { return layout_; }
+
+    // Retorna o handle do Graphics Pipeline vinculado antes de `vkCmdDraw()`.
+    VkPipeline handle() const { return pipeline_; }
+
+private:
+    VkRenderPass renderPass_ = VK_NULL_HANDLE;   // Descrição das operações sobre o anexo de cor
+    VkPipelineLayout layout_ = VK_NULL_HANDLE;   // Interface de Push Constants do pipeline
+    VkPipeline pipeline_ = VK_NULL_HANDLE;       // Estado compilado completo do pipeline gráfico
+
+    // Empacota um array binário SPIR-V em um objeto `VkShaderModule`.
+    // Para que serve: carregar o bytecode de shader diretamente para o driver Vulkan.
+    // Como funciona: preenche `VkShaderModuleCreateInfo` com `codeSize` em bytes e `pCode`.
+    static VkShaderModule createShaderModule(VkDevice device, const uint32_t* code, size_t sizeBytes) {
+        VkShaderModuleCreateInfo info{};
+        info.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+        info.codeSize = sizeBytes;
+        info.pCode = code;
+
+        VkShaderModule module = VK_NULL_HANDLE;
+        vkCheck(vkCreateShaderModule(device, &info, nullptr, &module), "vkCreateShaderModule");
+        return module;
+    }
+
+    // Define como a imagem de destino é limpa, desenhada e preparada para exibição.
+    // Para que serve: descrever o ciclo de vida do anexo de cor em cada quadro.
+    // Como funciona: configura `loadOp = CLEAR` (limpa para o fundo escuro),
+    //   `storeOp = STORE` (preserva o desenho), transição para `PRESENT_SRC_KHR`
+    //   e uma `VkSubpassDependency` garantindo sincronia de escrita de cor.
+    void createRenderPass(VkDevice device, VkFormat swapchainFormat) {
+        VkAttachmentDescription colorAttachment{};
+        colorAttachment.format = swapchainFormat;
+        colorAttachment.samples = VK_SAMPLE_COUNT_1_BIT;
+        colorAttachment.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        colorAttachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        colorAttachment.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+        colorAttachment.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+        colorAttachment.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        colorAttachment.finalLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+
+        VkAttachmentReference colorRef{};
+        colorRef.attachment = 0;
+        colorRef.layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+
+        VkSubpassDescription subpass{};
+        subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+        subpass.colorAttachmentCount = 1;
+        subpass.pColorAttachments = &colorRef;
+
+        // Barreira implícita garantindo que o estágio de saída de cor aguarde a aquisição.
+        VkSubpassDependency dependency{};
+        dependency.srcSubpass = VK_SUBPASS_EXTERNAL;
+        dependency.dstSubpass = 0;
+        dependency.srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+        dependency.srcAccessMask = 0;
+        dependency.dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+        dependency.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+
+        VkRenderPassCreateInfo renderPassInfo{};
+        renderPassInfo.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
+        renderPassInfo.attachmentCount = 1;
+        renderPassInfo.pAttachments = &colorAttachment;
+        renderPassInfo.subpassCount = 1;
+        renderPassInfo.pSubpasses = &subpass;
+        renderPassInfo.dependencyCount = 1;
+        renderPassInfo.pDependencies = &dependency;
+
+        vkCheck(vkCreateRenderPass(device, &renderPassInfo, nullptr, &renderPass_),
+                "vkCreateRenderPass");
+    }
+
+    // Configura todos os estágios fixos e programáveis do pipeline gráfico.
+    // Para que serve: compilar o pipeline único usado para desenhar toda a cena.
+    // Como funciona: conecta os dois módulos SPIR-V, descreve os vértices com
+    //   `Vertex`, usa topologia `TRIANGLE_LIST`, habilita estado dinâmico de
+    //   Viewport/Scissor, desativa face culling, aplica `BlendRule` e registra
+    //   o range de Push Constants para `AspectRatioRule`.
+    void createGraphicsPipeline(VkDevice device) {
+        VkShaderModule vertModule = createShaderModule(device, kVertexShaderSpv, sizeof(kVertexShaderSpv));
+        VkShaderModule fragModule = createShaderModule(device, kFragmentShaderSpv, sizeof(kFragmentShaderSpv));
+
+        VkPipelineShaderStageCreateInfo vertStage{};
+        vertStage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        vertStage.stage = VK_SHADER_STAGE_VERTEX_BIT;
+        vertStage.module = vertModule;
+        vertStage.pName = "main";
+
+        VkPipelineShaderStageCreateInfo fragStage{};
+        fragStage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        fragStage.stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+        fragStage.module = fragModule;
+        fragStage.pName = "main";
+
+        VkPipelineShaderStageCreateInfo shaderStages[] = {vertStage, fragStage};
+
+        const auto bindingDesc = Vertex::getBindingDescription();
+        const auto attrDescs = Vertex::getAttributeDescriptions();
+
+        VkPipelineVertexInputStateCreateInfo vertexInput{};
+        vertexInput.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+        vertexInput.vertexBindingDescriptionCount = 1;
+        vertexInput.pVertexBindingDescriptions = &bindingDesc;
+        vertexInput.vertexAttributeDescriptionCount = static_cast<uint32_t>(attrDescs.size());
+        vertexInput.pVertexAttributeDescriptions = attrDescs.data();
+
+        VkPipelineInputAssemblyStateCreateInfo inputAssembly{};
+        inputAssembly.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
+        inputAssembly.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+
+        // Viewport e Scissor dinâmicos permitem redimensionar a janela sem recriar o pipeline.
+        VkPipelineViewportStateCreateInfo viewportState{};
+        viewportState.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
+        viewportState.viewportCount = 1;
+        viewportState.scissorCount = 1;
+
+        std::array<VkDynamicState, 2> dynamicStates = {
+            VK_DYNAMIC_STATE_VIEWPORT,
+            VK_DYNAMIC_STATE_SCISSOR,
+        };
+        VkPipelineDynamicStateCreateInfo dynamicState{};
+        dynamicState.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
+        dynamicState.dynamicStateCount = static_cast<uint32_t>(dynamicStates.size());
+        dynamicState.pDynamicStates = dynamicStates.data();
+
+        VkPipelineRasterizationStateCreateInfo rasterizer{};
+        rasterizer.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
+        rasterizer.polygonMode = VK_POLYGON_MODE_FILL;
+        rasterizer.cullMode = VK_CULL_MODE_NONE; // Desenha independentemente da orientação horária/anti-horária
+        rasterizer.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+        rasterizer.lineWidth = 1.0f;
+
+        VkPipelineMultisampleStateCreateInfo multisampling{};
+        multisampling.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
+        multisampling.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+
+        // Aplica a regra de Alpha Blending Porter-Duff "Over" definida em BlendRule.
+        const VkPipelineColorBlendAttachmentState blendAttachment =
+            BlendRule::createAlphaOverAttachment();
+
+        VkPipelineColorBlendStateCreateInfo colorBlending{};
+        colorBlending.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
+        colorBlending.attachmentCount = 1;
+        colorBlending.pAttachments = &blendAttachment;
+
+        // Push constant para enviar o fator de escala (AspectRatioRule) ao Vertex Shader.
+        VkPushConstantRange pushRange{};
+        pushRange.stageFlags = VK_SHADER_STAGE_VERTEX_BIT;
+        pushRange.offset = 0;
+        pushRange.size = AspectRatioRule::sizeBytes();
+
+        VkPipelineLayoutCreateInfo layoutInfo{};
+        layoutInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+        layoutInfo.pushConstantRangeCount = 1;
+        layoutInfo.pPushConstantRanges = &pushRange;
+
+        vkCheck(vkCreatePipelineLayout(device, &layoutInfo, nullptr, &layout_),
+                "vkCreatePipelineLayout");
+
+        VkGraphicsPipelineCreateInfo pipelineInfo{};
+        pipelineInfo.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+        pipelineInfo.stageCount = 2;
+        pipelineInfo.pStages = shaderStages;
+        pipelineInfo.pVertexInputState = &vertexInput;
+        pipelineInfo.pInputAssemblyState = &inputAssembly;
+        pipelineInfo.pViewportState = &viewportState;
+        pipelineInfo.pRasterizationState = &rasterizer;
+        pipelineInfo.pMultisampleState = &multisampling;
+        pipelineInfo.pColorBlendState = &colorBlending;
+        pipelineInfo.pDynamicState = &dynamicState;
+        pipelineInfo.layout = layout_;
+        pipelineInfo.renderPass = renderPass_;
+        pipelineInfo.subpass = 0;
+
+        vkCheck(vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &pipelineInfo,
+                                          nullptr, &pipeline_),
+                "vkCreateGraphicsPipelines");
+
+        vkDestroyShaderModule(device, fragModule, nullptr);
+        vkDestroyShaderModule(device, vertModule, nullptr);
+    }
+};
+
+// ----------------------------------------------------------------------------
+// Classe que encapsula o Vertex Buffer na memória da GPU.
+// Para que serve: armazenar a lista linear de vértices gerada por
+//   `SceneComposer` para leitura rápida pela GPU durante `vkCmdDraw()`.
+// Como funciona: cria um `VkBuffer` com uso `VK_BUFFER_USAGE_VERTEX_BUFFER_BIT`,
+//   aloca memória `HOST_VISIBLE | HOST_COHERENT`, mapeia para o espaço da CPU
+//   via `vkMapMemory()`, copia os vértices com `std::memcpy()` e desmapeia.
+// ----------------------------------------------------------------------------
+class VertexBuffer {
+public:
+    // Aloca o buffer na GPU e envia o vetor de vértices fornecido.
+    // Para que serve: transferir a geometria construída na CPU para a GPU.
+    // Como funciona: valida vetor não-vazio, cria buffer, consulta requisitos de
+    //   alinhamento/memória, aloca e copia os bytes.
+    void upload(const VulkanContext& ctx, const std::vector<Vertex>& vertices) {
+        if (vertices.empty()) {
+            throw std::invalid_argument("Não é possível criar VertexBuffer vazio.");
+        }
+
+        vertexCount_ = static_cast<uint32_t>(vertices.size());
+        const VkDeviceSize bufferSize = sizeof(Vertex) * vertices.size();
+
+        VkBufferCreateInfo bufferInfo{};
+        bufferInfo.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        bufferInfo.size = bufferSize;
+        bufferInfo.usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
+        bufferInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+
+        vkCheck(vkCreateBuffer(ctx.device(), &bufferInfo, nullptr, &buffer_), "vkCreateBuffer");
+
+        VkMemoryRequirements memReq{};
+        vkGetBufferMemoryRequirements(ctx.device(), buffer_, &memReq);
+
+        VkMemoryAllocateInfo allocInfo{};
+        allocInfo.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+        allocInfo.allocationSize = memReq.size;
+        allocInfo.memoryTypeIndex = ctx.findMemoryType(
+            memReq.memoryTypeBits,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+
+        vkCheck(vkAllocateMemory(ctx.device(), &allocInfo, nullptr, &memory_),
+                "vkAllocateMemory");
+        vkCheck(vkBindBufferMemory(ctx.device(), buffer_, memory_, 0),
+                "vkBindBufferMemory");
+
+        void* data = nullptr;
+        vkCheck(vkMapMemory(ctx.device(), memory_, 0, bufferSize, 0, &data), "vkMapMemory");
+        std::memcpy(data, vertices.data(), static_cast<size_t>(bufferSize));
+        vkUnmapMemory(ctx.device(), memory_);
+    }
+
+    // Destrói o buffer e libera a memória alocada na GPU.
+    // Para que serve: evitar vazamento de VRAM ao encerrar a aplicação.
+    // Como funciona: libera `buffer_` antes de `memory_` e zera os contadores.
+    void cleanup(VkDevice device) {
+        if (buffer_ != VK_NULL_HANDLE) {
+            vkDestroyBuffer(device, buffer_, nullptr);
+            buffer_ = VK_NULL_HANDLE;
+        }
+        if (memory_ != VK_NULL_HANDLE) {
+            vkFreeMemory(device, memory_, nullptr);
+            memory_ = VK_NULL_HANDLE;
+        }
+        vertexCount_ = 0;
+    }
+
+    // Retorna o handle `VkBuffer` para vinculação com `vkCmdBindVertexBuffers()`.
+    VkBuffer handle() const { return buffer_; }
+
+    // Retorna a quantidade total de vértices armazenados para `vkCmdDraw()`.
+    uint32_t vertexCount() const { return vertexCount_; }
+
+private:
+    VkBuffer buffer_ = VK_NULL_HANDLE;       // Objeto de buffer Vulkan
+    VkDeviceMemory memory_ = VK_NULL_HANDLE; // Bloco de memória associado ao buffer
+    uint32_t vertexCount_ = 0;               // Quantidade total de vértices da cena
+};
+
+// ----------------------------------------------------------------------------
+// Classe orquestradora da aplicação Vulkan em tempo real.
+// Para que serve: coordenar o ciclo de vida completo da janela X11, dos
+//   subsistemas Vulkan, da gravação dos Command Buffers e da sincronização
+//   entre CPU e GPU.
+// Como funciona: instancia a regra `OpacityVisibilityRule` (triângulo = 0.95,
+//   letra J = 0.20), compõe a cena com `SceneComposer::createDefaultScene()`,
+//   inicializa o Vulkan, executa o loop em tempo real `drawFrame()` com 2
+//   frames em voo (double buffering via Semáforos e Fences) e faz cleanup.
+// ----------------------------------------------------------------------------
+class TriangleJApp {
+public:
+    // Ponto de entrada principal da aplicação: cria janela, inicializa, roda e limpa.
+    // Para que serve: encapsular toda a execução da cena em tempo real.
+    // Como funciona: executa a sequência ordenada window -> init -> loop -> cleanup.
+    void run() {
+        window_.create(800, 600, "Vulkan Tempo Real - Triângulo RGB Dominante + Letra J");
+        initVulkan();
+        mainLoop();
+        cleanup();
+    }
+
+private:
+    static constexpr int kMaxFramesInFlight = 2; // Quantidade de quadros simultâneos CPU/GPU
+
+    OpacityVisibilityRule visibilityRule_{}; // Regra de opacidade (triângulo 0.95 > letra 0.20)
+    x11::X11Window window_{};                // Janela gráfica X11 gerenciada por RAII
+    VulkanContext context_{};                // Instância, superfície, GPU e filas
+    VulkanSwapchain swapchain_{};            // Fila de imagens e framebuffers de tela
+    GraphicsPipeline pipeline_{};            // RenderPass, shaders e pipeline de blending
+    VertexBuffer vertexBuffer_{};            // Geometria composta enviada à memória da GPU
+
+    VkCommandPool commandPool_ = VK_NULL_HANDLE;            // Pool alocador de Command Buffers
+    std::vector<VkCommandBuffer> commandBuffers_;           // 1 Command Buffer por quadro em voo
+
+    std::vector<VkSemaphore> imageAvailableSemaphores_;     // Sinaliza imagem adquirida (GPU<->GPU)
+    std::vector<VkSemaphore> renderFinishedSemaphores_;     // Sinaliza renderização concluída (GPU<->GPU)
+    std::vector<VkFence> inFlightFences_;                   // Impede CPU de sobrescrever quadro em execução
+    uint32_t currentFrame_ = 0;                             // Índice cíclico [0..kMaxFramesInFlight-1]
+
+    // Inicializa todos os módulos gráficos e envia a geometria da cena à GPU.
+    // Para que serve: preparar o estado completo do Vulkan antes do primeiro quadro.
+    // Como funciona: inicializa contexto, swapchain, pipeline e framebuffers;
+    //   constrói a cena segundo `visibilityRule_` via `SceneComposer`, imprime
+    //   o resumo das camadas no terminal, envia os vértices e cria pool/sincronia.
+    void initVulkan() {
+        context_.init(window_);
+        swapchain_.create(context_, window_);
+        pipeline_.create(context_.device(), swapchain_.format());
+        swapchain_.createFramebuffers(context_.device(), pipeline_.renderPass());
+
+        const SceneComposer scene = SceneComposer::createDefaultScene(visibilityRule_);
+        scene.printLayerSummary(std::cout, visibilityRule_);
+        vertexBuffer_.upload(context_, scene.buildAllVertices());
+
+        createCommandPoolAndBuffers();
+        createSyncObjects();
+    }
+
+    // Cria o pool de comandos gráficos e aloca 1 Command Buffer por frame em voo.
+    // Para que serve: permitir regravar comandos a cada quadro sem alocações repetidas.
+    // Como funciona: usa `VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT` para
+    //   permitir `vkResetCommandBuffer()` individual antes de cada gravação.
+    void createCommandPoolAndBuffers() {
+        VkCommandPoolCreateInfo poolInfo{};
+        poolInfo.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+        poolInfo.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+        poolInfo.queueFamilyIndex = context_.queueFamilies().graphics;
+
+        vkCheck(vkCreateCommandPool(context_.device(), &poolInfo, nullptr, &commandPool_),
+                "vkCreateCommandPool");
+
+        commandBuffers_.resize(kMaxFramesInFlight);
+        VkCommandBufferAllocateInfo allocInfo{};
+        allocInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+        allocInfo.commandPool = commandPool_;
+        allocInfo.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        allocInfo.commandBufferCount = static_cast<uint32_t>(commandBuffers_.size());
+
+        vkCheck(vkAllocateCommandBuffers(context_.device(), &allocInfo, commandBuffers_.data()),
+                "vkAllocateCommandBuffers");
+    }
+
+    // Cria semáforos (sincronização GPU<->GPU) e fences (sincronização CPU<->GPU).
+    // Para que serve: evitar condições de corrida entre aquisição, desenho e exibição.
+    // Como funciona: cria `kMaxFramesInFlight` pares de semáforos e fences já
+    //   inicializadas como sinalizadas (`VK_FENCE_CREATE_SIGNALED_BIT`) para não
+    //   travar o primeiro quadro.
+    void createSyncObjects() {
+        imageAvailableSemaphores_.resize(kMaxFramesInFlight);
+        renderFinishedSemaphores_.resize(kMaxFramesInFlight);
+        inFlightFences_.resize(kMaxFramesInFlight);
+
+        VkSemaphoreCreateInfo semInfo{};
+        semInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+
+        VkFenceCreateInfo fenceInfo{};
+        fenceInfo.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+        fenceInfo.flags = VK_FENCE_CREATE_SIGNALED_BIT;
+
+        for (int i = 0; i < kMaxFramesInFlight; ++i) {
+            vkCheck(vkCreateSemaphore(context_.device(), &semInfo, nullptr, &imageAvailableSemaphores_[i]),
+                    "vkCreateSemaphore(imageAvailable)");
+            vkCheck(vkCreateSemaphore(context_.device(), &semInfo, nullptr, &renderFinishedSemaphores_[i]),
+                    "vkCreateSemaphore(renderFinished)");
+            vkCheck(vkCreateFence(context_.device(), &fenceInfo, nullptr, &inFlightFences_[i]),
+                    "vkCreateFence");
+        }
+    }
+
+    // Grava os comandos de renderização de um quadro no Command Buffer.
+    // Para que serve: instruir a GPU sobre como limpar o fundo e desenhar a cena.
+    // Como funciona: inicia o RenderPass com `visibilityRule_.clearColor()`,
+    //   vincula o Graphics Pipeline, atualiza Viewport/Scissor e a Push Constant
+    //   calculada por `AspectRatioRule`, vincula o VertexBuffer e dispara um
+    //   único `vkCmdDraw()` que desenha primeiro o triângulo e depois a letra "J".
+    void recordCommandBuffer(VkCommandBuffer cmd, uint32_t imageIndex) {
         VkCommandBufferBeginInfo beginInfo{};
-        beginInfo.sType =
-            VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
 
-        vkBeginCommandBuffer(commandBuffers[i], &beginInfo);
+        vkCheck(vkBeginCommandBuffer(cmd, &beginInfo), "vkBeginCommandBuffer");
 
-        VkClearValue clearValue{};
-        clearValue.color.float32[0] = 0.02f;
-        clearValue.color.float32[1] = 0.02f;
-        clearValue.color.float32[2] = 0.04f;
-        clearValue.color.float32[3] = 1.0f;
+        const auto& bg = visibilityRule_.clearColor();
+        VkClearValue clearColor{};
+        clearColor.color = {{bg[0], bg[1], bg[2], bg[3]}};
 
-        VkRenderPassBeginInfo renderInfo{};
-        renderInfo.sType =
-            VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
-        renderInfo.renderPass = renderPass;
-        renderInfo.framebuffer = framebuffers[i];
-        renderInfo.renderArea.extent = extent;
-        renderInfo.clearValueCount = 1;
-        renderInfo.pClearValues = &clearValue;
+        const VkExtent2D extent = swapchain_.extent();
+        VkRenderPassBeginInfo rpInfo{};
+        rpInfo.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+        rpInfo.renderPass = pipeline_.renderPass();
+        rpInfo.framebuffer = swapchain_.framebuffer(imageIndex);
+        rpInfo.renderArea.offset = {0, 0};
+        rpInfo.renderArea.extent = extent;
+        rpInfo.clearValueCount = 1;
+        rpInfo.pClearValues = &clearColor;
 
-        vkCmdBeginRenderPass(
-            commandBuffers[i],
-            &renderInfo,
-            VK_SUBPASS_CONTENTS_INLINE);
+        vkCmdBeginRenderPass(cmd, &rpInfo, VK_SUBPASS_CONTENTS_INLINE);
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_.handle());
 
-        vkCmdBindPipeline(
-            commandBuffers[i],
-            VK_PIPELINE_BIND_POINT_GRAPHICS,
-            pipeline);
+        VkViewport viewport{};
+        viewport.x = 0.0f;
+        viewport.y = 0.0f;
+        viewport.width = static_cast<float>(extent.width);
+        viewport.height = static_cast<float>(extent.height);
+        viewport.minDepth = 0.0f;
+        viewport.maxDepth = 1.0f;
+        vkCmdSetViewport(cmd, 0, 1, &viewport);
 
-        float resolution[] = {static_cast<float>(WIDTH),
-                              static_cast<float>(HEIGHT)};
+        VkRect2D scissor{{0, 0}, extent};
+        vkCmdSetScissor(cmd, 0, 1, &scissor);
 
-        vkCmdPushConstants(
-            commandBuffers[i],
-            pipelineLayout,
-            VK_SHADER_STAGE_FRAGMENT_BIT,
-            0,
-            sizeof(resolution),
-            resolution);
+        // Mantém a proporção geométrica 1:1 independentemente do aspecto da janela.
+        const AspectRatioRule aspectRule(extent);
+        vkCmdPushConstants(cmd, pipeline_.layout(), VK_SHADER_STAGE_VERTEX_BIT,
+                           0, AspectRatioRule::sizeBytes(), aspectRule.data());
 
-        vkCmdDraw(commandBuffers[i], 3, 1, 0, 0);
-        vkCmdEndRenderPass(commandBuffers[i]);
-        vkEndCommandBuffer(commandBuffers[i]);
+        const VkBuffer buffers[] = {vertexBuffer_.handle()};
+        const VkDeviceSize offsets[] = {0};
+        vkCmdBindVertexBuffers(cmd, 0, 1, buffers, offsets);
+
+        // Desenha todas as camadas na ordem do Pintor: triângulo RGB (0.95) -> letra J (0.20).
+        vkCmdDraw(cmd, vertexBuffer_.vertexCount(), 1, 0, 0);
+
+        vkCmdEndRenderPass(cmd);
+        vkCheck(vkEndCommandBuffer(cmd), "vkEndCommandBuffer");
     }
 
-    VkSemaphoreCreateInfo semaphoreInfo{};
-    semaphoreInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
-    vkCreateSemaphore(
-        device, &semaphoreInfo, nullptr, &imageAvailable);
-    vkCreateSemaphore(
-        device, &semaphoreInfo, nullptr, &renderFinished);
+    // Executa um ciclo completo de aquisição, gravação, envio e apresentação de quadro.
+    // Para que serve: produzir e exibir 1 quadro na janela em tempo real.
+    // Como funciona: aguarda a Fence do slot atual, adquire a próxima imagem da
+    //   Swapchain, regrava o Command Buffer, submete na fila gráfica e apresenta
+    //   na fila de apresentação, tratando redimensionamento (`OUT_OF_DATE` / `SUBOPTIMAL`).
+    void drawFrame() {
+        VkDevice device = context_.device();
+        vkWaitForFences(device, 1, &inFlightFences_[currentFrame_], VK_TRUE, UINT64_MAX);
 
-    VkFenceCreateInfo fenceInfo{};
-    fenceInfo.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
-    fenceInfo.flags = VK_FENCE_CREATE_SIGNALED_BIT;
-    vkCreateFence(device, &fenceInfo, nullptr, &fence);
-
-    while (true) {
-        vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_MAX);
-        vkResetFences(device, 1, &fence);
-
-        uint32_t imageIndex;
-        vkAcquireNextImageKHR(
+        uint32_t imageIndex = 0;
+        VkResult result = vkAcquireNextImageKHR(
             device,
-            swapchain,
+            swapchain_.handle(),
             UINT64_MAX,
-            imageAvailable,
+            imageAvailableSemaphores_[currentFrame_],
             VK_NULL_HANDLE,
             &imageIndex);
 
+        if (result == VK_ERROR_OUT_OF_DATE_KHR) {
+            swapchain_.recreate(context_, window_, pipeline_.renderPass());
+            return;
+        }
+        if (result != VK_SUCCESS && result != VK_SUBOPTIMAL_KHR) {
+            throw std::runtime_error("Falha ao adquirir imagem da Swapchain.");
+        }
+
+        vkResetFences(device, 1, &inFlightFences_[currentFrame_]);
+
+        VkCommandBuffer cmd = commandBuffers_[currentFrame_];
+        vkResetCommandBuffer(cmd, 0);
+        recordCommandBuffer(cmd, imageIndex);
+
+        VkSemaphore waitSemaphores[] = {imageAvailableSemaphores_[currentFrame_]};
+        VkPipelineStageFlags waitStages[] = {VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT};
+        VkSemaphore signalSemaphores[] = {renderFinishedSemaphores_[currentFrame_]};
+
         VkSubmitInfo submitInfo{};
         submitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-
-        VkSemaphore waitSemaphores[] = {imageAvailable};
-        VkPipelineStageFlags waitStages[] =
-            {VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT};
-
         submitInfo.waitSemaphoreCount = 1;
         submitInfo.pWaitSemaphores = waitSemaphores;
         submitInfo.pWaitDstStageMask = waitStages;
         submitInfo.commandBufferCount = 1;
-        submitInfo.pCommandBuffers = &commandBuffers[imageIndex];
-
-        VkSemaphore signalSemaphores[] = {renderFinished};
+        submitInfo.pCommandBuffers = &cmd;
         submitInfo.signalSemaphoreCount = 1;
         submitInfo.pSignalSemaphores = signalSemaphores;
 
-        vkQueueSubmit(graphicsQueue, 1, &submitInfo, fence);
+        vkCheck(vkQueueSubmit(context_.graphicsQueue(), 1, &submitInfo, inFlightFences_[currentFrame_]),
+                "vkQueueSubmit");
 
+        VkSwapchainKHR swapchains[] = {swapchain_.handle()};
         VkPresentInfoKHR presentInfo{};
         presentInfo.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
         presentInfo.waitSemaphoreCount = 1;
         presentInfo.pWaitSemaphores = signalSemaphores;
         presentInfo.swapchainCount = 1;
-        presentInfo.pSwapchains = &swapchain;
+        presentInfo.pSwapchains = swapchains;
         presentInfo.pImageIndices = &imageIndex;
 
-        vkQueuePresentKHR(presentQueue, &presentInfo);
-    }
-
-    vkDeviceWaitIdle(device);
-
-    vkDestroyFence(device, fence, nullptr);
-    vkDestroySemaphore(device, renderFinished, nullptr);
-    vkDestroySemaphore(device, imageAvailable, nullptr);
-
-    vkDestroyCommandPool(device, commandPool, nullptr);
-
-    for (VkFramebuffer framebuffer : framebuffers)
-        vkDestroyFramebuffer(device, framebuffer, nullptr);
-
-    vkDestroyPipeline(device, pipeline, nullptr);
-    vkDestroyPipelineLayout(device, pipelineLayout, nullptr);
-    vkDestroyRenderPass(device, renderPass, nullptr);
-
-    for (VkImageView view : imageViews)
-        vkDestroyImageView(device, view, nullptr);
-
-    vkDestroySwapchainKHR(device, swapchain, nullptr);
-    vkDestroyDevice(device, nullptr);
-    vkDestroySurfaceKHR(instance, surface, nullptr);
-    vkDestroyInstance(instance, nullptr);
-
-    return 0;
-}
-#endif
-
-static float sdBox(float px, float py, float bx, float by) {
-    const float dx = std::abs(px) - bx;
-    const float dy = std::abs(py) - by;
-    return std::hypot(std::max(dx, 0.0f), std::max(dy, 0.0f))
-         + std::min(std::max(dx, dy), 0.0f);
-}
-
-int main() {
-    VkApplicationInfo appInfo{};
-    appInfo.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
-    appInfo.pApplicationName = "J dentro do triangulo - headless";
-    appInfo.applicationVersion = VK_MAKE_VERSION(1, 0, 0);
-    appInfo.pEngineName = "Nenhum";
-    appInfo.engineVersion = VK_MAKE_VERSION(1, 0, 0);
-    appInfo.apiVersion = VK_API_VERSION_1_0;
-
-    VkInstanceCreateInfo instanceInfo{};
-    instanceInfo.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
-    instanceInfo.pApplicationInfo = &appInfo;
-
-    VkInstance instance = VK_NULL_HANDLE;
-    if (vkCreateInstance(&instanceInfo, nullptr, &instance) != VK_SUCCESS) {
-        std::cerr << "Falha ao criar instância Vulkan.\n";
-        return EXIT_FAILURE;
-    }
-
-    uint32_t deviceCount = 0;
-    VkResult result = vkEnumeratePhysicalDevices(instance, &deviceCount, nullptr);
-    if (result != VK_SUCCESS || deviceCount == 0) {
-        std::cerr << "Nenhum dispositivo Vulkan encontrado.\n";
-        vkDestroyInstance(instance, nullptr);
-        return EXIT_FAILURE;
-    }
-
-    std::vector<VkPhysicalDevice> devices(deviceCount);
-    result = vkEnumeratePhysicalDevices(instance, &deviceCount, devices.data());
-    if (result != VK_SUCCESS) {
-        vkDestroyInstance(instance, nullptr);
-        return EXIT_FAILURE;
-    }
-
-    VkPhysicalDeviceProperties properties{};
-    vkGetPhysicalDeviceProperties(devices[0], &properties);
-
-    std::ofstream image("hello-trig.ppm", std::ios::binary);
-    if (!image) {
-        std::cerr << "Não foi possível criar hello-trig.ppm.\n";
-        vkDestroyInstance(instance, nullptr);
-        return EXIT_FAILURE;
-    }
-
-    image << "P6\n" << WIDTH << ' ' << HEIGHT << "\n255\n";
-
-    const float ax = -0.75f, ay = -0.70f;
-    const float bx = 0.75f, by = -0.70f;
-    const float cx = 0.0f, cy = 0.75f;
-
-    for (uint32_t y = 0; y < HEIGHT; ++y) {
-        for (uint32_t x = 0; x < WIDTH; ++x) {
-            const float px = (2.0f * static_cast<float>(x) - WIDTH)
-                           / static_cast<float>(HEIGHT);
-            const float py = (HEIGHT - 2.0f * static_cast<float>(y))
-                           / static_cast<float>(HEIGHT);
-
-            const float e1 = (bx - ax) * (py - ay)
-                           - (by - ay) * (px - ax);
-            const float e2 = (cx - bx) * (py - by)
-                           - (cy - by) * (px - bx);
-            const float e3 = (ax - cx) * (py - cy)
-                           - (ay - cy) * (px - cx);
-
-            const bool inTriangle = e1 >= 0.0f && e2 >= 0.0f && e3 >= 0.0f;
-
-            const float stem = sdBox(px - 0.10f, py - 0.05f, 0.09f, 0.53f);
-            const float top = sdBox(px - 0.10f, py - 0.58f, 0.28f, 0.09f);
-            const float hook = sdBox(px + 0.13f, py + 0.48f, 0.32f, 0.09f);
-            const float side = sdBox(px + 0.36f, py + 0.25f, 0.09f, 0.23f);
-
-            const float jDistance = std::min(stem, std::min(top, std::min(hook, side)));
-
-            unsigned char r = 5, g = 5, b = 10;
-            if (inTriangle) {
-                r = 26;
-                g = 102;
-                b = 255;
-            }
-            if (jDistance < 0.0f) {
-                r = 255;
-                g = 255;
-                b = 245;
-            }
-
-            image.put(static_cast<char>(r));
-            image.put(static_cast<char>(g));
-            image.put(static_cast<char>(b));
+        result = vkQueuePresentKHR(context_.presentQueue(), &presentInfo);
+        if (result == VK_ERROR_OUT_OF_DATE_KHR || result == VK_SUBOPTIMAL_KHR || window_.consumeResized()) {
+            swapchain_.recreate(context_, window_, pipeline_.renderPass());
+        } else if (result != VK_SUCCESS) {
+            throw std::runtime_error("Falha ao apresentar imagem na janela.");
         }
+
+        currentFrame_ = (currentFrame_ + 1) % kMaxFramesInFlight;
     }
 
-    image.close();
-    std::cout << "Render Vulkan headless concluído em: "
-              << properties.deviceName << '\n';
-    std::cout << "Imagem gerada: hello-trig.ppm (800x600)\n";
+    // Loop contínuo em tempo real enquanto o usuário não solicitar fechamento.
+    // Para que serve: manter a renderização ativa e a janela responsiva.
+    // Como funciona: processa eventos X11 e desenha quadros em ciclo até
+    //   `window_.shouldClose()` tornar-se verdadeiro; ao sair, espera a GPU terminar.
+    void mainLoop() {
+        while (!window_.shouldClose()) {
+            window_.pollEvents();
+            if (window_.shouldClose()) {
+                break;
+            }
+            drawFrame();
+        }
+        vkDeviceWaitIdle(context_.device());
+    }
 
-    vkDestroyInstance(instance, nullptr);
+    // Libera todos os recursos Vulkan e X11 em ordem segura.
+    // Para que serve: encerrar o aplicativo de forma limpa sem vazamentos.
+    // Como funciona: destrói Swapchain, objetos de sincronização, CommandPool,
+    //   VertexBuffer, GraphicsPipeline, Context e por fim a janela X11.
+    void cleanup() {
+        VkDevice device = context_.device();
+        if (device != VK_NULL_HANDLE) {
+            swapchain_.cleanup(device);
+
+            for (int i = 0; i < kMaxFramesInFlight; ++i) {
+                if (inFlightFences_[i] != VK_NULL_HANDLE) {
+                    vkDestroyFence(device, inFlightFences_[i], nullptr);
+                }
+                if (renderFinishedSemaphores_[i] != VK_NULL_HANDLE) {
+                    vkDestroySemaphore(device, renderFinishedSemaphores_[i], nullptr);
+                }
+                if (imageAvailableSemaphores_[i] != VK_NULL_HANDLE) {
+                    vkDestroySemaphore(device, imageAvailableSemaphores_[i], nullptr);
+                }
+            }
+
+            if (commandPool_ != VK_NULL_HANDLE) {
+                vkDestroyCommandPool(device, commandPool_, nullptr);
+                commandPool_ = VK_NULL_HANDLE;
+            }
+
+            vertexBuffer_.cleanup(device);
+            pipeline_.cleanup(device);
+        }
+
+        context_.cleanup();
+        window_.destroy();
+    }
+};
+
+// ----------------------------------------------------------------------------
+// Função principal do programa.
+// Para que serve: ponto de entrada do executável `hello-trig`.
+// Como funciona: instancia `TriangleJApp`, executa `app.run()` e captura
+//   exceções padronizadas para exibir mensagem amigável em `std::cerr`.
+// ----------------------------------------------------------------------------
+int main() {
+    try {
+        TriangleJApp app;
+        app.run();
+    } catch (const std::exception& e) {
+        std::cerr << "Erro: " << e.what() << '\n';
+        return 1;
+    }
     return 0;
 }
